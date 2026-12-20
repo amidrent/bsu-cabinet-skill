@@ -22,7 +22,7 @@ Harden the `bsu-dump` CLI entrypoint in `bsu-cabinet/src/bsu_cabinet/dump.py` so
   - Writes a single JSON line `json.dumps({"ok": False, "error": code, "message": message}, ensure_ascii=False)` to `sys.stderr`.
   - Writes nothing to `sys.stdout`.
   - Returns exit code `2`.
-- Define private exception `class _SheetNotFoundError(KeyError): pass` inside `dump.py`. In `dump_xlsx(path, sheet_name)`, after `openpyxl.load_workbook(...)` opens the workbook, if `sheet_name is not None and sheet_name not in wb.sheetnames`, raise `_SheetNotFoundError(sheet_name)`. Because `_SheetNotFoundError` subclasses `KeyError`, programmatic callers catching `KeyError` keep identical behavior, while `main()` can unambiguously distinguish an absent requested sheet in a readable workbook from internal `KeyError` raised by `openpyxl` on malformed `.xlsx` ZIP archives (e.g. missing `[Content_Types].xml`).
+- Define private exception `class _SheetNotFoundError(KeyError): pass` inside `dump.py`. In `dump_xlsx(path, sheet_name)`, after `openpyxl.load_workbook(...)` opens the workbook, preserve the existing truthy selector check (`names = [sheet_name] if sheet_name else list(wb.sheetnames)`) and raise `_SheetNotFoundError(sheet_name)` ONLY when `sheet_name` is non-empty (`if sheet_name and sheet_name not in wb.sheetnames`). Because `_SheetNotFoundError` subclasses `KeyError` and an empty `sheet_name=""` still returns all sheets just like `sheet_name=None`, programmatic callers keep identical behavior, while `main()` can unambiguously distinguish an absent requested sheet in a readable workbook from internal `KeyError` raised by `openpyxl` on malformed `.xlsx` ZIP archives (e.g. missing `[Content_Types].xml`).
 - **`html` subcommand (cross-platform directory precedence, without altering `_read_input` or probing `"-"` as a path):**
   - Inside `try / except`:
     - If `args.source != "-"`, probe `if Path(args.source).is_dir(): return _emit_error("is_directory", f"Path is a directory: {args.source}")` before calling `_read_input(args.source)` (so directories return `"is_directory"` consistently on both Linux and Windows, where `Path.read_text` on a directory can raise `PermissionError`; never call `Path("-").is_dir()` when `args.source == "-"`).
@@ -70,7 +70,7 @@ Harden the `bsu-dump` CLI entrypoint in `bsu-cabinet/src/bsu_cabinet/dump.py` so
      - ZIP archive with a worksheet referencing a dangling shared-string index (`IndexError` during iteration).
      All must return exit `2`, empty `stdout`, and one valid JSON line on `stderr` with `error == "invalid_xlsx"`.
   9. `main(["xlsx", str(valid_xlsx), "--sheet", "Missing"])` -> exit `2`, empty `stdout`, single-line `stderr` JSON `error == "sheet_not_found"`.
-  10. Direct `dump_xlsx(tmp_path / "missing.xlsx")` still raises `FileNotFoundError`, and direct `dump_xlsx(valid_xlsx, "Missing")` still raises `KeyError` (programmatic behavior unchanged).
+  10. Direct `dump_xlsx(tmp_path / "missing.xlsx")` still raises `FileNotFoundError`, direct `dump_xlsx(valid_xlsx, "Missing")` still raises `KeyError`, and on a two-sheet workbook `dump_xlsx(two_sheet_xlsx, "")` returns the exact same two sheets as `dump_xlsx(two_sheet_xlsx)` (programmatic behavior unchanged).
 
 ---
 
