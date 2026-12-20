@@ -1,0 +1,64 @@
+{
+  "plan_id": "bsu-v03",
+  "project": "bsu-cabinet-skill",
+  "profile": "feature",
+  "outcome": "Upgrade bsu-cabinet-skill to v0.3.0 with structured card_one (16-field round-trip CardOneSave.Items), personal_plan, and formula_without_cached_value in bsu-dump; fail-closed pre-flight safeguards and compact readback_diff in bsu-http post; updated v0.3.0 skill/docs/mirrors (including PersonalPlanMainSaveResult_A/B and PersonalPlanMainSaveAllResult) with a mechanical mirror-drift test; and full backwards compatibility with all existing APIs and tests.",
+  "spec_path": "docs/specs/bsu-v03-spec.md",
+  "tickets": [
+    {
+      "id_ref": "BSU-V03-01",
+      "title": "BSU-V03-01: Add structured card_one, personal_plan, and formula_without_cached_value to bsu-dump",
+      "dod": "Per docs/specs/bsu-v03-spec.md §2.1: (1) In bsu-cabinet/src/bsu_cabinet/dump.py export CARD_ONE_FIELDS (exact 16 canonical CardOneSave.Items keys) and _parse_number helper (comma/dot decimals, int if integral, 0 for empty/unparseable); (2) Add additive parse_html(...)['card_one'] (None when no table.table-card or CardOne.js marker; else {id_emp_staff, courses, remarks, tables} parsing tr[vl] inside table.table-card#tbl-0..8 by CSS class with all 16 exact-typed fields matching simulator._normalize_card_item); (3) Add additive parse_html(...)['personal_plan'] (None when no PersonalPlan markers, excluding table.table-card from tbl-0 match; else {status_plan, id_emp_staff, tbl_0, tbl_10, tbl_20, tbl_30, tbl_2..5} skipping .res-a/.res-b/.itog-a/.itog-b summary rows while extracting totals); (4) Keep openpyxl lazily imported and preserve file/sheets keys in dump_xlsx, adding a second read_only data_only=False pass via zip_longest emitting formula_without_cached_value entries only when a formula cell (str starting with '=' or ArrayFormula.text) has cached value None (never flagging cached 0 or ''), including otherwise blank cached rows; (5) Add deterministic offline tests in bsu-cabinet/tests/test_dump.py verifying byte-exact CardOne round-trip against BsuSimulatorServer, CSS-class-order independence, personal_plan extraction & non-cross-contamination, and unevaluated vs cached-0/empty formulas; (6) Pass Docker L1 pytest (--ignore=tests/test_setup_onboarding.py) and ruff check src tests.",
+      "deps": [],
+      "allowed_paths": [
+        "bsu-cabinet/src/bsu_cabinet/dump.py",
+        "bsu-cabinet/tests/test_dump.py"
+      ],
+      "priority": 1,
+      "stack": "python",
+      "field": "brownfield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "BSU-V03-02",
+      "title": "BSU-V03-02: Add fail-closed pre-flight safeguards and compact readback_diff to bsu-http post",
+      "dod": "Per docs/specs/bsu-v03-spec.md §2.2: (1) Extend BsuHttpClient.post(...) in bsu-cabinet/src/bsu_cabinet/http_client.py with backwards-compatible keyword-only defaults preflight=False, allow_cardone_delete=False, allow_head_section=False, allow_locked_plan=False; in CLI main() enable preflight=not args.no_preflight by default and add flags --allow-cardone-delete, --allow-head-section, --allow-locked-plan, --no-preflight; (2) Missing --apply still fails closed first (WriteBlockedError, exit 2, zero HTTP); (3) When mutating and apply and preflight: block RatingPTS/DataInputStatus table=3 without allow_head_section; validate Teacher/CardOneSave schema (Key, Status 0..8, Items list of dicts containing all 16 dump.CARD_ONE_FIELDS with exact bool/numeric types) and fetch live /Teacher/CardOne to block dropped rows/identities (title, dt, group) Counter unless allow_cardone_delete (skip row-drop check if card_one is None); validate Teacher/PersonalPlanSaveTable non-empty DtStart/DtEnd as strict dd-mm-yyyy calendar dates; fetch live /Teacher/PersonalPlan for mutating Teacher/PersonalPlan* (except ChangeStatus/*) to enforce StatusPlan in (2,6) for MainSaveResult_A/B/AllResult and StatusPlan in (0,3) for plan-edit actions unless allow_locked_plan; (4) Add compact readback_diff (None on generic HTML; module-specific counts/deltas/totals on CardOne, PersonalPlan, RatingPTS) to post result without altering audit.jsonl schema; (5) Update test_simulator.py:152-155 CLI expectation to [GET /Teacher/PersonalPlan, POST, GET /Teacher/PersonalPlan] and add comprehensive tests in tests/test_auth_http.py and tests/test_simulator.py covering every guard, override flag, and readback_diff; (6) Pass Docker L1 pytest (--ignore=tests/test_setup_onboarding.py) and ruff check src tests.",
+      "deps": [
+        "BSU-V03-01"
+      ],
+      "allowed_paths": [
+        "bsu-cabinet/src/bsu_cabinet/http_client.py",
+        "bsu-cabinet/tests/test_auth_http.py",
+        "bsu-cabinet/tests/test_simulator.py"
+      ],
+      "priority": 2,
+      "stack": "python",
+      "field": "brownfield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "BSU-V03-03",
+      "title": "BSU-V03-03: Update skill docs, actual-report endpoints, v0.3.0 version, and mirror-drift test",
+      "dod": "Per docs/specs/bsu-v03-spec.md §2.3: (1) Update cabinet-map.md (byte-identical in .agents/skills/bsu-cabinet/ and docs/bsu-cabinet/) adding Teacher/PersonalPlanMainSaveResult_A, Teacher/PersonalPlanMainSaveResult_B, Teacher/PersonalPlanMainSaveAllResult from docs/bsu-cabinet/site-js/ plus structured bsu-dump keys (card_one, personal_plan, formula_without_cached_value) and bsu-http post pre-flight safeguards/flags/readback_diff; (2) Tighten .agents/skills/bsu-cabinet/SKILL.md (preserving exact YAML frontmatter, local sibling links, amidrent uv tool install, plugin-cache warning, zero docs/bsu-cabinet/ strings) to direct agents to structured bsu-dump JSON and bsu-http safeguards instead of ad-hoc HTML parsers or repo-source grepping; (3) Update individual-plan-guide.md and lesson-card-guide.md (byte-identical mirrors in .agents/skills/bsu-cabinet/ and docs/bsu-cabinet/) to match v0.3.0 structured keys and safeguards; (4) Bump version 0.2.0 -> 0.3.0 in bsu-cabinet/pyproject.toml, bsu-cabinet/uv.lock (mo-bsu-cabinet entry only), .claude-plugin/plugin.json, and .claude-plugin/marketplace.json (no tags/releases); (5) Strengthen bsu-cabinet/tests/test_setup_onboarding.py with dynamic shared-filename mirror-drift test (every .md shared between .agents/skills/bsu-cabinet and docs/bsu-cabinet except SKILL.md must be byte-identical) and assertions for the 3 report endpoints and v0.3.0 CLI keys/flags; (6) Verify cmp -s on all 4 mirrors, valid JSON manifests, 0 PII/secrets, Docker L1 pytest passes, and note host test_setup_onboarding.py will also be run at Stage 6.",
+      "deps": [],
+      "allowed_paths": [
+        ".agents/skills/bsu-cabinet/SKILL.md",
+        ".agents/skills/bsu-cabinet/cabinet-map.md",
+        ".agents/skills/bsu-cabinet/individual-plan-guide.md",
+        ".agents/skills/bsu-cabinet/lesson-card-guide.md",
+        "docs/bsu-cabinet/cabinet-map.md",
+        "docs/bsu-cabinet/individual-plan-guide.md",
+        "docs/bsu-cabinet/lesson-card-guide.md",
+        "bsu-cabinet/pyproject.toml",
+        "bsu-cabinet/uv.lock",
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        "bsu-cabinet/tests/test_setup_onboarding.py"
+      ],
+      "priority": 1,
+      "stack": "python",
+      "field": "brownfield",
+      "review_mode": "dual"
+    }
+  ]
+}
