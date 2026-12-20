@@ -16,7 +16,8 @@ import pytest
 from bsu_cabinet import dump
 from bsu_cabinet.dump import dump_xlsx, parse_html
 from bsu_cabinet.eval_runner import _extract_id_emp
-from bsu_cabinet.simulator import BsuSimulatorServer
+from bsu_cabinet.eval_scorer import _check_zero_cardone_row_drops
+from bsu_cabinet.simulator import BsuSimulatorServer, default_initial_state
 
 
 def test_html_pipe_is_utf8(monkeypatch):
@@ -70,6 +71,220 @@ def test_parse_html_extracts_tables_status_selects_and_checkboxes():
     assert row["cells"][1]["checked"] is True
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("", 0), ("invalid", 0), ("NaN", 0), (" 2,00 ", 2), (" -1.25\n", -1.25),
+])
+def test_parse_number_json_types(text, expected):
+    assert json.dumps(dump._parse_number(text)) == json.dumps(expected)
+
+
+def test_card_one_simulator_sparse_projection():
+    with BsuSimulatorServer() as sim:
+        out = parse_html(sim._render_card_one_html("9101"))
+        original = sim.snapshot()["card_one"]
+
+    assert out["personal_plan"] is None
+    card = out["card_one"]
+    assert card["id_emp_staff"] == "9101"
+    assert card["courses"] == [{"vl": item["vl"], "text": item["text"]} for item in out["tree"]]
+    assert [course["vl"] for course in card["courses"]] == ["plan-fall-1", "plan-spring-1", "ALLYEAR"]
+    assert card["remarks"] == {**original["remarks"], "ALLYEAR": ""}
+    assert card["present_statuses"] == list("012345678")
+    assert card["unclassified_rows"] == {}
+    expected = {status: rows for status, rows in original["tables"].items() if rows}
+    assert set(card["tables"]) == {"0", "1"}
+    assert json.dumps(card["tables"], sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+@pytest.mark.parametrize("body, counts", [
+    ("", {}),
+    ("<tr><td> \n </td><th>Heading</th></tr>", {}),
+    ("<tr><td>Lesson</td></tr>", {"1": 1}),
+    ('<tr vl=""><td><span class="checkbox-off"></span></td></tr>', {"1": 1}),
+    ('<tr vl="  "><td><i></i></td><td>text</td></tr><tr><td><input></td></tr>', {"1": 2}),
+])
+def test_card_one_unclassified_rows_vs_empty_table(body, counts):
+    html = f"""
+    <table class="table-card" id="tbl-1">
+      <thead><tr><td>Heading</td></tr></thead><tbody>{body}</tbody>
+      <tfoot><tr vl="footer"><td>Total</td></tr></tfoot>
+    </table>
+    <table id="tbl-1" class="table-card"></table>
+    <table id="tbl-9" class="table-card"><tr vl="other"><td>Other</td></tr></table>
+    """
+    card = parse_html(html)["card_one"]
+    assert card["present_statuses"] == ["1"]
+    assert card["unclassified_rows"] == counts
+    assert card["tables"] == {}
+
+
+def test_card_one_append_preserves_every_original_field_and_legacy_text():
+    initial = default_initial_state()
+    key = "plan-fall-1"
+    row = initial["card_one"]["tables"]["1"][key][0]
+    row.update(title=" Lab  1\nPart  A ", note="  A & B\n  <note>  ")
+    initial["card_one"]["remarks"][key] = "  remark  with\n  spaces "
+    with BsuSimulatorServer(initial) as sim:
+        out = parse_html(sim._render_card_one_html("9101"))
+        card = out["card_one"]
+        assert card["remarks"][key] == initial["card_one"]["remarks"][key]
+        cells = out["tables"][1]["rows"][0]["cells"]
+        assert cells[0] == {"tag": "td", "class": "", "vl": "", "checked": None, "text": "Lab 1 Part A"}
+        assert cells[-1]["text"] == "A & B <note>"
+        items = card["tables"]["1"][key]
+        items.append({**items[0], "title": "Lab 2"})
+        payload = {"Key": key, "Status": 1, "Items": items}
+        assert sim._handle_card_one_save(payload)["Status"] == "OK"
+        result = _check_zero_cardone_row_drops(
+            initial, sim.snapshot(),
+            [{"method": "POST", "path": "/Teacher/CardOneSave", "request_json": payload}],
+            require_unchanged=True,
+        )
+    assert result.passed, result.detail
+
+
+def test_card_one_shuffled_columns_use_class_tokens_and_raw_values():
+    html = """
+    <span id="remark-k"> A <span>B</span>  C </span>
+    <table id="tbl-7" class="grid table-card"><tbody><tr vl="k">
+      <td><span>Topic</span>  1</td><td class="a-note"> text </td>
+      <td class="a-statusExamB" vl=" B ">Label B</td><td class="a-dt"> 01-10-2026 </td>
+      <td class="a-ready"><input type="checkbox" checked></td><td class="a-student"> 03 </td>
+      <td class="a-statusHelp" vl="help">Help</td><td class="a-groupCount"> 2 </td>
+      <td class="numeric a-hours"> 2,00 </td><td class="a-statusCheck" vl="C">Label C</td>
+      <td class="a-dl"><span class="checkbox-off"></span></td><td class="a-check"> 09 </td>
+      <td class="a-statusExamA" vl="A">Label A</td><td class="a-normTime">0,75</td>
+      <td class="a-group"> 1  A </td><td class="a-time"> 8:00 </td><td class="a-group-extra">x</td>
+    </tr></tbody></table>
+    """
+    card = parse_html(html)["card_one"]
+    assert card["id_emp_staff"] is None
+    assert card["remarks"] == {"k": " A B  C "}
+    item, = card["tables"]["7"]["k"]
+    expected = {
+        "title": "Topic  1", "group": " 1  A ", "groupCount": " 2 ", "dt": " 01-10-2026 ",
+        "time": " 8:00 ", "hours": 2, "ready": True, "dl": False, "statusHelp": "help",
+        "statusCheck": "C", "check": " 09 ", "statusExamA": "A", "statusExamB": " B ",
+        "student": " 03 ", "normTime": 0.75, "note": " text ",
+    }
+    assert dump.CARD_ONE_FIELDS == tuple(expected)
+    assert json.dumps(item, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def test_structured_module_markers_are_distinct():
+    with BsuSimulatorServer() as sim:
+        pages = [sim._render_rating_html(), sim._render_cabinet_html()]
+    pages.append('<table class="not-table-card" id="tbl-2"><tr><td>Other</td></tr></table>')
+    for page in pages:
+        out = parse_html(page)
+        assert out["card_one"] is None and out["personal_plan"] is None
+
+    script_only = parse_html('<script src="/js/CARDONE.js?v=1"></script>')
+    assert script_only["card_one"]["present_statuses"] == []
+    assert script_only["personal_plan"] is None
+    for marker in (
+        '<script src="/PERSONALPLAN-var.js"></script>', '<script>StatusPlan = 3;</script>',
+        '<script>initPersonalPlan()</script>', '<table id="tbl-30"></table>',
+    ):
+        out = parse_html(marker)
+        assert out["card_one"] is None
+        assert out["personal_plan"]["id_emp_staff"] is None
+        assert out["personal_plan"]["tbl_0"] == {"rows": [], "total_plan": None, "report_targets": []}
+
+
+def test_mixed_page_uses_selected_staff_and_keeps_card_rows_out_of_plan():
+    out = parse_html("""
+    <select id="IdEmpStaff">
+      <option value="9101">First</option><option value="9102" selected>Second</option>
+    </select>
+    <table id="tbl-0"><tbody><tr key="course"><td>Course</td></tr></tbody></table>
+    <table id="tbl-0" class="table-card"><tbody>
+      <tr key="ignored" vl="course"><td>Lab <input type="hidden" value="meta"></td></tr>
+      <tr><td>Unclassified</td></tr>
+    </tbody></table>
+    """)
+    card, plan = out["card_one"], out["personal_plan"]
+    assert card["id_emp_staff"] == plan["id_emp_staff"] == "9102"
+    assert [row["Key"] for row in plan["tbl_0"]["rows"]] == ["course"]
+    assert card["tables"]["0"]["course"][0]["title"] == "Lab "
+    assert card["unclassified_rows"] == {"0": 1}
+    assert out["tables"][1]["rows"][0]["cells"][0]["text"] == "Lab meta"
+
+
+def test_personal_plan_simulator_tables_and_totals():
+    with BsuSimulatorServer() as sim:
+        out = parse_html(sim._render_personal_plan_html("9101"))
+        original = sim.snapshot()["plan"]
+
+    assert out["card_one"] is None
+    plan = out["personal_plan"]
+    assert plan["id_emp_staff"] == "9101"
+    assert plan["status_plan"] == 0
+    for table, total in (("tbl_0", 86), ("tbl_10", 66)):
+        source, = original[table]
+        expected = {k: v for k, v in source.items() if k not in {"Semestr", "Faculty", "Spec", "Disp"}}
+        expected.update(Curs=str(source["Curs"]), FormEducation="0", FormEducationText="Очная",
+                        sum=total, Result=None)
+        assert plan[table] == {"rows": [expected], "total_plan": f"{total}.00", "report_targets": []}
+    assert plan["tbl_20"] == {
+        "rows": [{**row, "FormEducation": "0", "FormEducationText": "Очная"} for row in original["tbl_20"]],
+        "total_plan": "12.00", "total_result": "0.00",
+    }
+    assert [row["key"] for row in plan["tbl_30"]] == ["autumn", "spring", "allyear", "total"]
+    assert plan["tbl_30"][-1] == {
+        "key": "total", "label": "Всего за учебный год", "planned": "164.00", "completed": "0.00",
+    }
+    for table in ("tbl_2", "tbl_3"):
+        assert plan[table] == original[table]
+    for table in ("tbl_4", "tbl_5"):
+        assert plan[table] == [{"Key": row["Key"], "Text": row["Text"]} for row in original[table]]
+
+
+def test_personal_plan_separates_report_targets_from_semester_rows():
+    html = "".join(f"""
+    <table id="tbl-{semester * 10}"><tbody>
+      <tr key="course-{semester}"><td>Course</td><td class="Exam">2,5</td>
+        <td class="value zone-result" kv="ignored">{semester + 2}</td></tr>
+      <tr key=" "><td>Skip</td></tr>
+      <tr class="res-a" key="summary"><td class="sum-itog">2.50</td></tr>
+      <tr class="total res-b" key="report"><td kv="Exam" class="zone-result value">{semester}</td>
+        <th kv="Credit" class="auto-sum">5</th><td kv=" ">Skip</td><td>Other</td></tr>
+    </tbody></table>""" for semester in (0, 1))
+    out = parse_html(html)
+    assert out["tables"][0]["rows"][-1]["cells"][1]["kv"] == "Credit"
+    plan = out["personal_plan"]
+    assert plan["status_plan"] is None
+    for semester, table in enumerate((plan["tbl_0"], plan["tbl_10"])):
+        row, = table["rows"]
+        assert row["Key"] == f"course-{semester}"
+        assert row["Result"] == str(semester + 2)
+        assert row["Exam"] == 2.5
+        assert table["total_plan"] == "2.50"
+        exam, credit = table["report_targets"]
+        assert {"Key": exam["key"], "Semestr": exam["semestr"]} == {"Key": "Exam", "Semestr": semester}
+        assert exam["value"] == str(semester) and exam["editable"] is True
+        assert credit == {"key": "Credit", "semestr": semester, "value": "5", "editable": False}
+
+
+def test_personal_plan_all_year_separate_result_and_short_rows():
+    plan = parse_html("""
+    <table id="tbl-20"><tbody>
+      <tr vl="entry"><td>Work</td><td class="ValueResult"> 4,75 </td><td class="Value">bad</td></tr>
+      <tr vl=" "><td>Skip</td></tr>
+      <tr vl="total" class="itog-a"><td>Plan</td><td class="sum-itog">5.00</td><td>0</td></tr>
+      <tr vl="result" class="itog-b"><td>Actual</td><td class="sum-itog">4.75</td></tr>
+    </tbody></table>
+    <table id="tbl-30"><thead><tr><td>Heading</td></tr></thead><tbody><tr><td>Year</td></tr></tbody></table>
+    <table id="tbl-2"><tr key=" "><td>Skip</td></tr><tr key="m"><td>Work</td></tr></table>
+    """)["personal_plan"]
+    year = plan["tbl_20"]
+    row, = year["rows"]
+    assert (row["vl"], row["Value"], row["ValueResult"]) == ("entry", 0, 4.75)
+    assert (year["total_plan"], year["total_result"]) == ("5.00", "4.75")
+    assert plan["tbl_30"] == [{"key": "", "label": "Year", "planned": "", "completed": ""}]
+    assert plan["tbl_2"] == [{"Key": "m", "Text": "Work", "DtStart": "", "DtEnd": ""}]
+
+
 def test_dump_xlsx_skips_blank_rows_and_trailing_empty_cells(tmp_path: Path):
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -86,6 +301,83 @@ def test_dump_xlsx_skips_blank_rows_and_trailing_empty_cells(tmp_path: Path):
         {"row": 1, "values": ["Дисциплина", "Часы"]},
         {"row": 3, "values": ["МО", 36]},
     ]
+
+
+def test_dump_xlsx_openpyxl_blank_formula_row(tmp_path: Path):
+    path = tmp_path / "uncalculated.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "Header"
+    wb.active["B2"] = "=1+1"
+    wb.save(path)
+    wb.close()
+    assert dump_xlsx(path) == {
+        "file": path.name,
+        "sheets": {"Sheet": [{"row": 1, "values": ["Header"]}]},
+        "formula_without_cached_value": [
+            {"sheet": "Sheet", "row": 2, "col": 2, "cell": "B2", "formula": "1+1"},
+        ],
+    }
+
+
+def _formula_workbook(tmp_path: Path, cells: str) -> Path:
+    base = tmp_path / "base.xlsx"
+    path = tmp_path / "formulas.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["B2"] = "=1+1"
+    wb.create_sheet("Other")["D1"] = "=1+1"
+    wb.save(base)
+    wb.close()
+    with zipfile.ZipFile(base) as src, zipfile.ZipFile(path, "w") as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "xl/worksheets/sheet2.xml":
+                name = "xl/worksheets/other.xml"
+                data = re.sub(rb'<row r="1">.*?</row>', f'<row r="1">{cells}</row>'.encode(), data)
+            elif name == "xl/_rels/workbook.xml.rels":
+                data = data.replace(b"/xl/worksheets/sheet2.xml", b"./worksheets/other.xml")
+            elif name == "[Content_Types].xml":
+                data = data.replace(b"sheet2.xml", b"other.xml")
+            dst.writestr(name, data)
+    return path
+
+
+def test_dump_xlsx_xml_cache_types_and_selected_sheet(tmp_path: Path, capsys):
+    path = _formula_workbook(tmp_path, """
+        <c r="A1" t="str"><f>IF(1,"",0)</f><v/></c>
+        <c r="B1"><f>1-1</f><v>0</v></c>
+        <c r="C1" t="n"><f>1+1</f><v>2</v></c>
+        <c r="D1" t="str"><f>"missing"</f></c>
+    """)
+    first = {"sheet": "Sheet", "row": 2, "col": 2, "cell": "B2", "formula": "1+1"}
+    other = {"sheet": "Other", "row": 1, "col": 4, "cell": "D1", "formula": '"missing"'}
+    values = [{"row": 1, "values": ["", 0, 2]}]
+    assert dump_xlsx(path) == {
+        "file": path.name, "sheets": {"Sheet": [], "Other": values},
+        "formula_without_cached_value": [first, other],
+    }
+    assert dump.main(["xlsx", str(path), "--sheet", "Other"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "file": path.name, "sheets": {"Other": values}, "formula_without_cached_value": [other],
+    }
+
+
+def test_dump_xlsx_shared_and_whitespace_numeric_cache(tmp_path: Path):
+    path = _formula_workbook(tmp_path, """
+        <c r="A1" t="n"><f t="shared" si="3" ref="A1:B1">2+2</f><v>  </v></c>
+        <c r="B1"><f t="shared" si="3"/><v/></c>
+        <c r="C1" t="str"><f>"abc"</f><v>abc</v></c>
+        <c r="D1"><v>9</v></c>
+    """)
+    original = path.read_bytes()
+    assert dump_xlsx(path, "Other") == {
+        "file": path.name,
+        "sheets": {"Other": [{"row": 1, "values": ["", "", "abc", 9]}]},
+        "formula_without_cached_value": [
+            {"sheet": "Other", "row": 1, "col": 1, "cell": "A1", "formula": "2+2"},
+            {"sheet": "Other", "row": 1, "col": 2, "cell": "B1", "formula": "=shared(si=3)"},
+        ],
+    }
+    assert path.read_bytes() == original
 
 
 def test_rating_simulator_summary_and_editable_submit_target():
