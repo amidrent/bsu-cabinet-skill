@@ -407,6 +407,47 @@ def test_skill_mirrors(filename):
     assert all(p.is_file() and not p.is_symlink() for p in SKILL.iterdir())
 
 
+def test_shared_markdown_mirrors():
+    for path in SKILL.glob("*.md"):
+        mirror = DOCS / path.name
+        if path.name != "SKILL.md" and mirror.is_file():
+            assert path.read_bytes() == mirror.read_bytes(), path.name
+
+
+@pytest.mark.parametrize("filename", ("SKILL.md", "cabinet-map.md"))
+def test_structured_dumps_and_write_guards(filename):
+    text = (SKILL / filename).read_text(encoding="utf-8")
+    for term in (
+        "bsu-dump html", "card_one", "personal_plan", "report_targets", "`rating`",
+        "bsu-dump xlsx", "formula_without_cached_value", "bsu-http post",
+        "readback_diff", "--verify-get", "--allow-cardone-delete",
+        "--allow-head-section", "--allow-locked-plan", "--no-preflight",
+    ):
+        assert term in text
+
+
+@pytest.mark.parametrize("filename", ("cabinet-map.md", "individual-plan-guide.md"))
+def test_plan_report_endpoints(filename):
+    text = (SKILL / filename).read_text(encoding="utf-8")
+    for term in (
+        "Teacher/PersonalPlanMainSaveResult_A", "Teacher/PersonalPlanMainSaveResult_B",
+        "Teacher/PersonalPlanMainSaveAllResult", "personal_plan", "report_targets",
+        "formula_without_cached_value", "StatusPlan", "dd-mm-yyyy",
+        "--verify-get", "--allow-locked-plan", "readback_diff",
+    ):
+        assert term in text
+
+
+@pytest.mark.parametrize("filename", ("SKILL.md", "cabinet-map.md", "lesson-card-guide.md"))
+def test_card_one_round_trip_guidance(filename):
+    text = (SKILL / filename).read_text(encoding="utf-8")
+    for term in (
+        "card_one.tables[status][key]", "CardOneSave.Items", "present_statuses",
+        "unclassified_rows", "--verify-get", "--allow-cardone-delete", "readback_diff",
+    ):
+        assert term in text
+
+
 def _markdown_link_targets(text):
     """Read inline destinations after balanced labels, including nested brackets."""
     depth = 0
@@ -478,6 +519,10 @@ def test_claude_plugin_manifests():
     assert not {"strict", "skills", "version"}.intersection(entry)
     project = tomllib.loads((ROOT / "bsu-cabinet/pyproject.toml").read_text(encoding="utf-8"))
     assert plugin["version"] == project["project"]["version"]
+    assert marketplace["metadata"]["version"] == plugin["version"]
+    lock = tomllib.loads((ROOT / "bsu-cabinet/uv.lock").read_text(encoding="utf-8"))
+    (package,) = [p for p in lock["package"] if p["name"] == project["project"]["name"]]
+    assert package["version"] == plugin["version"]
     assert plugin["skills"] == ["./.agents/skills/bsu-cabinet"]
     (relative,) = plugin["skills"]
     assert ".." not in relative and "\\" not in relative

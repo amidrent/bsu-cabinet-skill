@@ -1,6 +1,6 @@
 {
   "name": "bsu-cabinet",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Кабинет преподавателя БГУ (teacher-cabinet.bsu.by): вход по SMS, индивидуальный план, рейтинг ППС, карточки занятий (КАР), расписание ФПМИ и поиск в ЭБ БГУ.",
   "author": {
     "name": "amidrent"

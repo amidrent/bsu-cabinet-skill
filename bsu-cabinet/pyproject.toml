@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mo-bsu-cabinet"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight HTTP/JSON CLI and skill for BSU teacher cabinet (teacher-cabinet.bsu.by)"
 requires-python = ">=3.12"
 dependencies = [
