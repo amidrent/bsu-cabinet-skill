@@ -1,0 +1,22 @@
+{
+  "plan_id": "bsu-pilot-dump-v1",
+  "project": "bsu-cabinet-skill",
+  "profile": "quick",
+  "outcome": "Harden bsu-dump CLI in bsu-cabinet/src/bsu_cabinet/dump.py with --compact single-line JSON output and deterministic JSON stderr error reporting (exit 2) for missing, directory, permission, corrupt/unsupported xlsx, and missing-sheet inputs while preserving programmatic APIs and full test coverage.",
+  "spec_path": "docs/specs/bsu-pilot-dump-spec.md",
+  "tickets": [
+    {
+      "id_ref": "BSU-PILOT-01",
+      "title": "BSU-PILOT-01: Add --compact JSON mode and structured JSON error handling to bsu-dump CLI",
+      "dod": "Per docs/specs/bsu-pilot-dump-spec.md: (1) In bsu-cabinet/src/bsu_cabinet/dump.py add --compact (action='store_true', default False) to both html and xlsx subparsers in main(argv), emitting single-line JSON with separators=(',', ':') when set and preserving indent=2 by default; (2) Add _emit_error(code, message) emitting single-line JSON {'ok': False, 'error': code, 'message': message} to sys.stderr (nothing to stdout) and returning exit code 2; handle FileNotFoundError ('file_not_found'), IsADirectoryError ('is_directory'), PermissionError ('permission_denied'), and other OSError ('io_error') in html/xlsx, plus KeyError ('sheet_not_found') and (openpyxl.utils.exceptions.InvalidFileException, zipfile.BadZipFile, EOFError, xml.etree.ElementTree.ParseError, ValueError) ('invalid_xlsx') in xlsx while keeping openpyxl lazily imported and preserving parse_html/dump_xlsx/_read_input programmatic exception behavior; (3) Preserve all existing tests in bsu-cabinet/tests/test_dump.py and add deterministic offline tests covering --compact vs default for html and xlsx, missing file and directory errors for html and xlsx, corrupt zip .xlsx and unsupported extension .txt ('invalid_xlsx'), missing --sheet ('sheet_not_found'), and unchanged FileNotFoundError from direct dump_xlsx(); (4) Verify pytest passes with 0 failures and 0 errors.",
+      "allowed_paths": [
+        "bsu-cabinet/src/bsu_cabinet/dump.py",
+        "bsu-cabinet/tests/test_dump.py"
+      ],
+      "priority": 1,
+      "stack": "python",
+      "field": "brownfield",
+      "review_mode": "dual"
+    }
+  ]
+}
