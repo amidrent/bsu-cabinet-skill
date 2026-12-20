@@ -337,7 +337,7 @@ Keep existing keys (`action`, `mutating`, `response`, `verify_get`) intact and a
 - **Stage 6 Host Verification (after `df-daemon` merges all 3 tickets into `main`):**
   1. `uv lock --check`, `uv sync --frozen --extra dev`, `.venv/bin/ruff check src tests`, full `.venv/bin/pytest -q` (INCLUDING `tests/test_setup_onboarding.py`), `.venv/bin/bsu-eval --mode reference --format markdown` (`7/7 PASS`, `1.00 / 1.00`).
   2. `dfc hygiene-check --repo . --range 9111b03..HEAD` (`0 hits`).
-  3. **Commit author gate (`BSU-COMMIT-AUTHOR`):** check **every** new commit in `9111b03..HEAD` with `git log --format="%h %an <%ae>" 9111b03..HEAD` and verify exact author `amidrent <mydum.bsu@gmail.com>`. Any mismatch (e.g. `Factory <factory@localhost>`) **FAILS acceptance and blocks `git push`** even if L1, L2, and hygiene are green!
+  3. **Commit author gate (`BSU-COMMIT-AUTHOR`):** check **every** new commit in `9111b03..HEAD` with `git log --format="%h %an <%ae>" 9111b03..HEAD` and compare each commit's exact `%an` and `%ae` against the repository's configured `amidrent` owner identity (`$(git config user.name)` == `"amidrent"` and `%ae` == `$(git config user.email)`, strictly rejecting `Factory`, `localhost`, or any mismatched author/email). Any mismatch **FAILS acceptance and blocks `git push`** even if L1, L2, and hygiene are green!
   4. Verify `book.db` records green L1 AND recorded **cross-family L2 `APPROVE`** proofs for every merged ticket (`BSU-V03-01`, `BSU-V03-02`, `BSU-V03-03`).
 - **A/B Live Agent Eval (`S1–S7` × 3 families, comparable to `baseline-v020`):**
   - Run `bsu-eval --mode agent` via `~/.local/state/bsu-eval/hc_eval_adapter.py` with identical settings (`--thinking medium`, all 7 scenarios `S1–S7`, models `DeepSeek v4.1 Flash`, `Gemini Helium`, `GPT-6.3 Astra`) into `~/.local/state/bsu-eval/runs/v030-ab/`.
@@ -348,7 +348,7 @@ Keep existing keys (`action`, `mutating`, `response`, `verify_get`) intact and a
     1. Recorded green L1 (full host `pytest`, `ruff`, `uv lock --check`, `bsu-eval --mode reference`),
     2. Recorded cross-family L2 `APPROVE` proofs in `book.db` covering all included changes,
     3. `dfc hygiene-check --repo . --range 9111b03..HEAD` returns `0 hits`,
-    4. Every new commit in `9111b03..HEAD` is authored exactly by `amidrent <mydum.bsu@gmail.com>`.
+    4. Every new commit in `9111b03..HEAD` matches the exact configured `amidrent` repository author name and email (`git config user.name` == `"amidrent"`, `%ae` == `git config user.email`, never `Factory`/`localhost`).
   - Any missing or failed gate **STOPS** `git push` until fixed and re-verified.
 - **CTO Report (`@thread:thr_jfhuxxrcjq`):**
   - Include tested `main` SHA, A/B comparison table (`До v0.2.0` vs `После v0.3.0`, per-family scores/time/tokens/turns/cost + honest S7 trace check), honest `dfc` friction feedback from external Team Lead perspective, and explicit sync notice for updating `agent-catalog`.
