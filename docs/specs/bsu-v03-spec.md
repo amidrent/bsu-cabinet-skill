@@ -1,4 +1,4 @@
-# BSU Cabinet `v0.3.0` Specification (`bsu-v03`)
+# BSU Cabinet `v0.3.0` Specification (`bsu-v03`, R2)
 
 ## 1. Objective & Evidence
 Upgrade `bsu-cabinet-skill` from `v0.2.0` (`9111b03`) to `v0.3.0` based directly on the live `baseline-v020` agent evaluation (`S1–S7` × 3 model families via `~/.local/state/bsu-eval/hc_eval_adapter.py`):
@@ -7,9 +7,9 @@ Upgrade `bsu-cabinet-skill` from `v0.2.0` (`9111b03`) to `v0.3.0` based directly
 - `GPT-6.3 Astra`: **6/7** (`559.5s`, `0.74M` tokens), failing `S7: zero_cardone_row_drops` for the exact same reason.
 
 Additionally:
-- `bsu-dump xlsx` cannot distinguish an empty cell from an unevaluated Excel formula (`data_only=True` yields `None` for both).
+- `bsu-dump xlsx` cannot distinguish an empty cached string formula (`t="str"` with `<v/>`) from an unevaluated formula (no `<v>` element) using `openpyxl`'s `data_only=True` value stream alone.
 - `bsu-http post` lacks mechanical pre-flight guards for `CardOneSave` row/field loss, `RatingPTS/DataInputStatus` department-head section `table=3`, `PersonalPlanSaveTable` date format, and locked `StatusPlan` writes.
-- `cabinet-map.md` omits three actual-report endpoints present in `docs/bsu-cabinet/site-js/` (`PersonalPlanMainSaveResult_A`, `PersonalPlanMainSaveResult_B`, `PersonalPlanMainSaveAllResult`).
+- `cabinet-map.md` omits three actual-report endpoints present in `docs/bsu-cabinet/site-js/` (`PersonalPlanMainSaveResult_A`, `PersonalPlanMainSaveResult_B`, `PersonalPlanMainSaveAllResult`), and `bsu-dump html` omits `.res-b` report targets (`kv` edit keys).
 
 All changes MUST remain **100% backwards-compatible** with existing JSON keys, CLI commands, programmatic APIs, and `bsu-eval` reference solvers. Zero new dependencies (`openpyxl` stays lazily imported inside `dump_xlsx` / `xlsx` CLI branch). Zero PII or secrets in Git.
 
@@ -17,7 +17,7 @@ All changes MUST remain **100% backwards-compatible** with existing JSON keys, C
 
 ## 2. Ticket Contracts
 
-### 2.1 `BSU-V03-01` — Structured `card_one`, `personal_plan`, and Unevaluated Formula Detection in `bsu-dump`
+### 2.1 `BSU-V03-01` — Structured `card_one`, `personal_plan`, and XML-Accurate Formula Detection in `bsu-dump`
 - **AllowedPaths:**
   - `bsu-cabinet/src/bsu_cabinet/dump.py`
   - `bsu-cabinet/tests/test_dump.py`
@@ -34,8 +34,8 @@ CARD_ONE_FIELDS: tuple[str, ...] = (
 ```
 Helper `_parse_number(text: str) -> int | float`: strip whitespace, replace `,` with `.`; return `0` for empty or unparseable strings; parse via `float(...)`, returning `int(val)` if `val.is_integer()` else `val`. (Matches `simulator.py:_num_out` semantics.)
 
-#### 2.1.2 `parse_html(html)["card_one"]`
-Add additive top-level key `"card_one": dict | None` to `parse_html(...)` return value (keeping all existing keys `title`, `status_plan`, `scripts`, `selects`, `tree`, `tables`, `links`, `rating` intact):
+#### 2.1.2 `parse_html(html)["card_one"]` (Lossless Text + Sparse Tables + Present Statuses)
+Add additive top-level key `"card_one": dict | None` to `parse_html(...)` return value (keeping all existing legacy keys `title`, `status_plan`, `scripts`, `selects`, `tree`, `tables`, `links`, `rating` **completely unchanged**):
 - Return `None` unless the page has CardOne markers: at least one `<table class="... table-card ...">` OR a `<script src="...CardOne.js...">` (case-insensitive substring `"cardone.js"`).
 - When populated:
   ```json
@@ -43,6 +43,7 @@ Add additive top-level key `"card_one": dict | None` to `parse_html(...)` return
     "id_emp_staff": "9101",
     "courses": [{"vl": "plan-fall-1", "text": "..."}],
     "remarks": {"plan-fall-1": "..."},
+    "present_statuses": ["0", "1", "2", "3", "4", "5", "6", "7", "8"],
     "tables": {
       "1": {
         "plan-fall-1": [
@@ -69,42 +70,55 @@ Add additive top-level key `"card_one": dict | None` to `parse_html(...)` return
     }
   }
   ```
+- **Lossless text rule (`BSU-CARD-TEXT`):** Inside `_TableParser`, accumulate raw unnormalized character data (`_cell_raw_parts: list[str]` joined via `"".join(...)` without `" ".join(...split())`) on every cell in addition to the existing normalized `cell["text"]`. For structured `card_one` rows, use the **raw text** for `title`, `note`, `group`, `groupCount`, `dt`, `time`, `check`, `student` (and `vl` attribute raw values for `statusHelp`, `statusCheck`, `statusExamA`, `statusExamB`; `.strip()` only inside `_parse_number` for `hours`/`normTime`). Repeated spaces, leading/trailing spaces, and newlines inside `title`/`note` MUST be preserved verbatim without altering legacy `tables[*].rows[*].cells[*].text`! (Also preserve raw text for `remarks[key]` from `<span id="remark-<key>">`.)
 - **Cell parsing rule (by CSS class, never fragile column index):**
-  - Only parse `table.table-card` whose `id` matches `^tbl-([0-8])$` and only body `tr` elements with a non-empty `vl` attribute.
+  - Track every `<table class="table-card">` whose `id` matches `^tbl-([0-8])$` in `present_statuses` (sorted unique status strings) even if it contains zero `tr[vl]` rows — this lets `bsu-http post` pre-flight distinguish a **verified empty table** (`"1" in present_statuses`) from a **missing table** (`"1" not in present_statuses`)!
+  - Only parse body `tr` elements with a non-empty `vl` attribute.
   - Extract `td` fields strictly by CSS class token match:
-    - `title`: `cells[0]["text"]`
-    - `group`: `.a-group` text (else `""`)
-    - `groupCount`: `.a-groupCount` text (else `""`)
-    - `dt`: `.a-dt` text (else `""`)
-    - `time`: `.a-time` text (else `""`)
-    - `hours`: `_parse_number(.a-hours text)` (else `0`)
+    - `title`: `cells[0]` raw text
+    - `group`: `.a-group` raw text (else `""`)
+    - `groupCount`: `.a-groupCount` raw text (else `""`)
+    - `dt`: `.a-dt` raw text (else `""`)
+    - `time`: `.a-time` raw text (else `""`)
+    - `hours`: `_parse_number(.a-hours raw text)` (else `0`)
     - `ready`: `bool(.a-ready checked)` (else `False`)
     - `dl`: `bool(.a-dl checked)` (else `False`)
     - `statusHelp`: `.a-statusHelp` `vl` attribute (else `""`)
     - `statusCheck`: `.a-statusCheck` `vl` attribute (else `""`)
-    - `check`: `.a-check` text (else `""`)
+    - `check`: `.a-check` raw text (else `""`)
     - `statusExamA`: `.a-statusExamA` `vl` attribute (else `""`)
     - `statusExamB`: `.a-statusExamB` `vl` attribute (else `""`)
-    - `student`: `.a-student` text (else `""`)
-    - `normTime`: `_parse_number(.a-normTime text)` (else `0`)
-    - `note`: `.a-note` text (else `""`)
-  - Record `vl` attribute on every parsed `<td>`/`<th>` (already present in `_TableParser`).
-  - Every emitted row MUST contain all 16 `CARD_ONE_FIELDS` keys with exact types (`str`, `int | float`, `bool`) so round-tripping straight into `Teacher/CardOneSave` passes `eval_scorer._check_zero_cardone_row_drops(..., require_unchanged=True)` without modifying a single field!
+    - `student`: `.a-student` raw text (else `""`)
+    - `normTime`: `_parse_number(.a-normTime raw text)` (else `0`)
+    - `note`: `.a-note` raw text (else `""`)
+  - Every emitted row MUST contain all 16 `CARD_ONE_FIELDS` keys with exact types (`str`, `int | float`, `bool`) so round-tripping straight into `Teacher/CardOneSave` passes `eval_scorer._check_zero_cardone_row_drops(..., require_unchanged=True)` byte-for-byte even with repeated spaces and line breaks!
   - `id_emp_staff`: selected `<option value>` from `selects["IdEmpStaff"]` (or `None` if absent).
   - `courses`: `[{"vl": item["vl"], "text": item["text"]}]` from `parser.tree`.
-  - `remarks`: capture `<span id="remark-<key>">text</span>` into `remarks[key] = normalized_text`.
-  - Only include `status` / `course_key` dicts inside `tables` when at least one row exists (or `{}` if none).
+  - `remarks`: map `<key> -> <raw_text>` from `<span id="remark-<key>">`.
+  - `tables`: **sparse** — only include `status` / `course_key` keys that have at least one parsed `tr[vl]` row (or `{}` when no rows exist).
 
-#### 2.1.3 `parse_html(html)["personal_plan"]`
+#### 2.1.3 `parse_html(html)["personal_plan"]` (Including `.res-b` Report Targets)
 Add additive top-level key `"personal_plan": dict | None` to `parse_html(...)` return value:
-- Return `None` unless the page has PersonalPlan markers: `status_plan is not None`, OR a script containing `"personalplan"` (case-insensitive), OR a table with `id` in `{"tbl-0", "tbl-10", "tbl-20", "tbl-30"}` that does **NOT** have CSS class `"table-card"`. (Prevents misclassifying CardOne pages as PersonalPlan.)
+- Return `None` unless the page has PersonalPlan markers: `status_plan is not None`, OR a script containing `"personalplan"` (case-insensitive), OR a table with `id` in `{"tbl-0", "tbl-10", "tbl-20", "tbl-30"}` that does **NOT** have CSS class `"table-card"`.
 - When populated:
   ```json
   {
     "status_plan": 0,
     "id_emp_staff": "9101",
-    "tbl_0": {"rows": [...], "total_plan": "263.20"},
-    "tbl_10": {"rows": [...], "total_plan": "268.90"},
+    "tbl_0": {
+      "rows": [...],
+      "total_plan": "263.20",
+      "report_targets": [
+        {"key": "Exam", "semestr": 0, "value": "0", "editable": true}
+      ]
+    },
+    "tbl_10": {
+      "rows": [...],
+      "total_plan": "268.90",
+      "report_targets": [
+        {"key": "Exam", "semestr": 1, "value": "0", "editable": true}
+      ]
+    },
     "tbl_20": {"rows": [...], "total_plan": "239.00", "total_result": "0.00"},
     "tbl_30": [{"key": "autumn", "label": "...", "planned": "...", "completed": "..."}],
     "tbl_2": [{"Key": "...", "Text": "...", "DtStart": "...", "DtEnd": "..."}],
@@ -113,47 +127,55 @@ Add additive top-level key `"personal_plan": dict | None` to `parse_html(...)` r
     "tbl_5": [{"Key": "...", "Text": "..."}]
   }
   ```
+- Record `kv` attribute on every parsed `<td>`/`<th>` cell in `_TableParser` (alongside existing `key`, `unit`, `price`, `special`).
 - **Semester tables (`tbl-0`, `tbl-10`):**
-  - Only parse `tr` rows with non-empty `key` attribute (skip `.res-a` / `.res-b` summary rows).
-  - Fields: `Key` (`tr["key"]`), `DispText` (`cells[0]`), `FacultyText` (`cells[1]` if present), `Curs` (`.Curs` text), `FormEducation` (`.FormEducation` `vl` attr), `FormEducationText` (`.FormEducation` text), `SpecText` (`cells[4]` if present), integer/numeric fields by CSS class (`CountLine`, `CountGroups`, `CountGroupsSub`, `CountStudent_lecture`, `CountStudent_practical`, `CountStudent_laboratory`, `CountStudentAlien`, `Clock_lecture_a`, `Clock_lecture_b`, `Clock_practical_a`, `Clock_practical_b`, `Clock_laboratory_a`, `Clock_laboratory_b`, `Clock_ucr_a`, `Clock_ucr_b`, `Collocvium`, `Help_now`, `Help_personal`, `Help_group`, `Check_control`, `Exam`, `Credit`, `sum`), and `Description` (`.Description` text).
+  - Only parse `tr` rows with non-empty `key` attribute into `rows` (skip `.res-a` / `.res-b` summary rows).
+  - Row fields: `Key` (`tr["key"]`), `DispText` (`cells[0]`), `FacultyText` (`cells[1]` if present), `Curs` (`.Curs` text), `FormEducation` (`.FormEducation` `vl` attr), `FormEducationText` (`.FormEducation` text), `SpecText` (`cells[4]` if present), numeric fields by CSS class (`CountLine`, `CountGroups`, `CountGroupsSub`, `CountStudent_lecture`, `CountStudent_practical`, `CountStudent_laboratory`, `CountStudentAlien`, `Clock_lecture_a`, `Clock_lecture_b`, `Clock_practical_a`, `Clock_practical_b`, `Clock_laboratory_a`, `Clock_laboratory_b`, `Clock_ucr_a`, `Clock_ucr_b`, `Collocvium`, `Help_now`, `Help_personal`, `Help_group`, `Check_control`, `Exam`, `Credit`, `sum`), and `Description` (`.Description` text).
   - `total_plan`: text of `.sum-itog` cell inside `tr.res-a` (or `None` if absent).
+  - **`report_targets` (`BSU-REPORT-KEY`):** separately parse cells with non-empty `kv` attribute inside `tr.res-b` rows of `#tbl-0` (`semestr: 0`) and `#tbl-10` (`semestr: 1`), emitting `{"key": cell["kv"], "semestr": 0 if tbl_id == "tbl-0" else 1, "value": cell["text"], "editable": "zone-result" in cell["class"].split()}` (matching `PersonalPlan-ur-semestr.js:99-105,116,189-200`).
 - **All-year table (`tbl-20`):**
-  - Only parse `tr` rows with non-empty `vl` attribute (skip `.itog-a` / `.itog-b` summary rows).
-  - Fields: `vl` (`tr["vl"]`), `Label` (`cells[0]`), `Faculty` (`.Faculty` `vl`), `FacultyText` (`.Faculty` text), `Spec` (`.Spec` `vl`), `SpecText` (`.Spec` text), `FormEducation` (`.FormEducation` `vl`), `FormEducationText` (`.FormEducation` text), numeric fields (`Curs`, `CountLine`, `CountGroups`, `CountGroupsSub`, `CountStudent`, `CountStudentAlien`, `Value`, `ValueResult`), `Description` (`.Description` text).
-  - `total_plan`: text of `.sum-itog` in `tr.itog-a` (else `None`).
-  - `total_result`: text of `.sum-itog` in `tr.itog-b` if present, else `cells[2]["text"]` of `tr.itog-a` if present, else `None`.
+  - Only parse `tr` rows with non-empty `vl` attribute (skip `.itog-a` / `.itog-b`).
+  - Fields: `vl`, `Label` (`cells[0]`), `Faculty` (`.Faculty` `vl`), `FacultyText`, `Spec` (`.Spec` `vl`), `SpecText`, `FormEducation` (`.FormEducation` `vl`), `FormEducationText`, numeric fields (`Curs`, `CountLine`, `CountGroups`, `CountGroupsSub`, `CountStudent`, `CountStudentAlien`, `Value`, `ValueResult`), `Description`.
+  - `total_plan`: `.sum-itog` in `tr.itog-a` (else `None`).
+  - `total_result`: `.sum-itog` in `tr.itog-b` if present, else `cells[2]["text"]` of `tr.itog-a` if present, else `None`.
 - **Totals table (`tbl-30`):** each body row with cells → `{"key": tr["key"], "label": cells[0], "planned": cells[1] if len>1 else "", "completed": cells[2] if len>2 else ""}`.
 - **Variable tables (`tbl-2`, `tbl-3`, `tbl-4`, `tbl-5`):** only rows with non-empty `key` attribute; `tbl-2`/`tbl-3` include `Key`, `Text`, `DtStart`, `DtEnd`; `tbl-4`/`tbl-5` include `Key`, `Text`.
 - `id_emp_staff`: selected `<option value>` from `selects["IdEmpStaff"]` (or `None`).
 
-#### 2.1.4 `dump_xlsx(path, sheet_name=None)["formula_without_cached_value"]`
+#### 2.1.4 `dump_xlsx(path, sheet_name=None)["formula_without_cached_value"]` (XML Cache Metadata)
 - Keep existing `file` and `sheets` keys 100% unchanged and keep `openpyxl` lazily imported inside `dump_xlsx`.
-- Open a second lightweight read-only pass `wb_f = openpyxl.load_workbook(path, data_only=False, read_only=True)` (always closed in `finally:`).
-- For each selected sheet in `names`, iterate `itertools.zip_longest(ws_val.iter_rows(values_only=True), ws_f.iter_rows(values_only=True), fillvalue=())` (and columns with `zip_longest(..., fillvalue=None)`):
-  - Detect a formula cell when `isinstance(f_val, str) and f_val.startswith("=")` OR (`getattr(f_val, "text", None)` is a `str` starting with `"="`, using `f_val.text`).
-  - When that cell's cached value in `data_only=True` is `None` (NOT `0` and NOT `""`), append:
-    `{"sheet": name, "row": r_idx, "col": c_idx, "cell": f"{get_column_letter(c_idx)}{r_idx}", "formula": formula_text}`
-  - Note: even if an entire row is blank in `data_only=True` (so omitted from `sheets[name]`), its unevaluated formulas MUST still be reported in `formula_without_cached_value`!
+- To distinguish a cached empty string formula (`<c r="B1" t="str"><f>...</f><v/></c>` or `<v></v>`) from a truly unevaluated formula (`<c r="B2"><f>...</f></c>` with **no `<v>` element**!) and cached zero (`<c r="B3"><f>...</f><v>0</v></c>`), inspect the selected sheets' raw worksheet XML directly inside the `.xlsx` ZIP using stdlib `zipfile` + `xml.etree.ElementTree` (`BSU-XLSX-EMPTY-CACHE`):
+  - Resolve each selected sheet name to its worksheet XML part via `xl/workbook.xml` and `xl/_rels/workbook.xml.rels` (normalizing relative targets and leading `/`).
+  - Iterate every `<c>` element in the sheet XML:
+    - A cell is a formula cell iff it has an `<f>` child element (`cell.find("{*}f") is not None`).
+    - A formula cell has a cached value iff it has a `<v>` child element (`cell.find("{*}v") is not None`) — note: `<v/>`, `<v></v>`, and `<v>0</v>` ALL have a `<v>` element and are therefore **NOT** flagged! ONLY formula cells with **missing `<v>` element** (or formula cells with shared/empty `<f>` where `<v>` is absent) are flagged!
+    - Extract cell ref `r` (e.g. `"B2"`), row/col integers (from ref via `openpyxl.utils.cell.coordinate_to_tuple`), and formula text (`f_el.text or ""`; if shared formula `t="shared"` with `si` attribute and empty text, record the `si` marker or `f"=shared(si={si})"`).
+    - Append `{"sheet": name, "row": r_idx, "col": c_idx, "cell": ref, "formula": formula_text}`.
+  - Works even when the entire row is blank in `data_only=True` (omitted from `sheets[name]`).
 - Return `{"file": path.name, "sheets": sheets, "formula_without_cached_value": unevaluated}`.
 
 #### 2.1.5 Tests (`bsu-cabinet/tests/test_dump.py`)
-Add offline tests covering:
-- `card_one` parsed from `BsuSimulatorServer._render_card_one_html` matches `sim.snapshot()["card_one"]["tables"]` **byte-for-byte** (exact 16 fields, exact types, `id_emp_staff`, `courses`, `remarks`).
-- `card_one` parses real-portal-style row with arbitrary column order (CSS class lookup, `statusHelp`/`statusCheck`/`statusExamA`/`statusExamB` `vl` attr) and returns `None` on `PersonalPlan`, `RatingPTS`, and generic HTML.
-- `personal_plan` parsed from `BsuSimulatorServer._render_personal_plan_html` extracts `status_plan`, `id_emp_staff`, `tbl_0`, `tbl_10`, `tbl_20` (including `total_plan`/`total_result`), `tbl_30`, `tbl_2..5`; returns `None` on `CardOne`, `RatingPTS`, and generic HTML.
-- `dump_xlsx` detects unevaluated formula (`=SUM(A1:A2)` with `cached=None`) even on an otherwise blank cached row, does NOT flag a formula with cached `0` or `""`, respects `--sheet`, and keeps `file`/`sheets` unchanged.
+Add deterministic offline tests covering:
+- **`card_one` sparse projection oracle (`BSU-CARD-ORACLE`):** parse `BsuSimulatorServer._render_card_one_html("9101")`; assert `present_statuses == [str(i) for i in range(9)]`; assert empty statuses (`2..8`) are omitted from `card_one["tables"]`; compare every populated `(status, key)` pair against `sim.snapshot()["card_one"]["tables"][status][key]` using type-sensitive JSON equality (`json.dumps(..., sort_keys=True)`); assert `id_emp_staff == "9101"`, `courses` match tree items, and `remarks` match rendered `<span id="remark-*">` (including `ALLYEAR`).
+- **`card_one` lossless whitespace round-trip (`BSU-CARD-TEXT`):** render a `CardOne` row whose `title` and `note` contain repeated spaces and a newline (e.g. `"Lab  1\nPart  A"`), parse via `dump.parse_html(...)["card_one"]`, append one new row, and verify `eval_scorer._check_zero_cardone_row_drops(..., require_unchanged=True)` PASSES with zero drift (while confirming legacy `tables[*].rows[*].cells[*].text` remains unchanged/normalized).
+- **`card_one` column-order independence:** real-portal-style row with shuffled columns parses accurately via CSS class lookup and `vl` attrs for `statusHelp`/`statusCheck`/`statusExamA`/`statusExamB`; returns `None` on `PersonalPlan`, `RatingPTS`, and generic HTML.
+- **`personal_plan` + `.res-b` report targets (`BSU-REPORT-KEY`):** parse `BsuSimulatorServer._render_personal_plan_html` (extracting `status_plan`, `id_emp_staff`, `tbl_0`, `tbl_10`, `tbl_20` totals, `tbl_30`, `tbl_2..5`) AND a synthetic HTML with autumn (`tbl-0`) and spring (`tbl-10`) `tr.res-b` rows containing `td.zone-result[kv="Exam"]` — verify deriving `{"Key": "Exam", "Semestr": 0|1}` from `personal_plan["tbl_0"|"tbl_10"]["report_targets"]` alone! Returns `None` on `CardOne`, `RatingPTS`, and generic HTML.
+- **`dump_xlsx` XML formula cache metadata (`BSU-XLSX-EMPTY-CACHE`):** build a real `.xlsx` archive with (a) uncached numeric formula on an otherwise blank row (no `<v>`), (b) string formula with `t="str"` and `<v/>` (cached empty string), (c) numeric formula with `<v>0</v>` (cached zero), and (d) cached non-zero formula. Assert **only** (a) is reported in `formula_without_cached_value`, respecting `--sheet`, while `file` and `sheets` stay exact.
 
 ---
 
-### 2.2 `BSU-V03-02` — Mechanical Pre-Flight Safeguards & Compact `readback_diff` in `bsu-http post`
+### 2.2 `BSU-V03-02` — Fail-Closed Pre-Flight Safeguards & Target-Specific `readback_diff` in `bsu-http post`
 - **AllowedPaths:**
   - `bsu-cabinet/src/bsu_cabinet/http_client.py`
   - `bsu-cabinet/tests/test_auth_http.py`
   - `bsu-cabinet/tests/test_simulator.py`
 - **Dependencies:** `["BSU-V03-01"]` (`priority: 2`)
 
-#### 2.2.1 Backwards-Compatible API & New CLI Flags
-- Extend `BsuHttpClient.post(...)` with optional keyword-only flags defaulting to preserve existing programmatic callers (`test_simulator.py`, `eval_runner.py`):
+#### 2.2.1 Route Normalization, API & New CLI Flags (`BSU-GUARD-ROUTING`)
+- Add helper `guard_action_path(path: str) -> str`:
+  - Parse via `urlsplit(path.strip())`.
+  - Reject any mutating action containing a non-empty query string or fragment during preflight (`WriteBlockedError`) — OR normalize path cleanly to `parsed.path.strip().strip("/")` (and if `parsed.query` or `parsed.fragment` is non-empty on a guarded path, apply the EXACT same guard or block with `WriteBlockedError` before POST! Specifically: strip leading/trailing slashes and lowercase-compare for guard dispatch so `RatingPTS/DataInputStatus/`, `Teacher/CardOneSave/`, `Teacher/CardOneSave?x=1`, `Teacher/PersonalPlanSaveTable/?a=1` NEVER bypass guards!).
+- Extend `BsuHttpClient.post(...)` with backwards-compatible keyword-only defaults (leaving existing programmatic callers untouched unless `preflight=True`):
   ```python
   def post(
       self,
@@ -174,51 +196,77 @@ Add offline tests covering:
   - `--allow-locked-plan` (`action="store_true"`, default `False`)
   - `--no-preflight` (`action="store_true"`, default `False`)
 
-#### 2.2.2 Fail-Closed Pre-Flight Rules (when `mutating and apply and preflight`)
-Note: missing `--apply` still fails closed FIRST with `WriteBlockedError` (`exit 2`, zero HTTP requests).
-1. **`RatingPTS/DataInputStatus`:**
+#### 2.2.2 Staff Context Binding (`BSU-PREFLIGHT-TARGET`)
+For pre-flight GET and mandatory read-back GET on `Teacher/CardOne*` and `Teacher/PersonalPlan*`:
+- Default target path: `default_verify_path(action)` (`/Teacher/CardOne` or `/Teacher/PersonalPlan`).
+- If caller passes explicit `verify_get` (`--verify-get`):
+  - For `Teacher/CardOneSave` / `Teacher/CardOneSaveRemark`: require normalized `verify_get` path to match `^/Teacher/CardOne(?:/[^/]+)?$` (otherwise raise `WriteBlockedError` before POST because pre-flight cannot bind to the same staff context!).
+  - For `Teacher/PersonalPlan*` (except `ChangeStatus/*`): require normalized `verify_get` path to match `^/Teacher/PersonalPlan(?:/[^/]+)?$` (otherwise raise `WriteBlockedError` before POST!).
+- Use that exact validated `target_path` for **BOTH** the pre-flight snapshot `GET` and the post-write read-back `GET`, so two staff contexts (`9101` vs `9102`) are never mixed!
+
+#### 2.2.3 Fail-Closed Pre-Flight Rules (when `mutating and apply and preflight`)
+Missing `--apply` always fails closed FIRST (`WriteBlockedError`, `exit 2`, zero HTTP).
+1. **`RatingPTS/DataInputStatus` (normalized route match):**
    - Payload must be a `dict`. If `str(payload.get("table", "")).strip() == "3"` and not `allow_head_section` → raise `WriteBlockedError` (`exit 2`, zero HTTP requests) explaining section `3` is department-head-only (override: `--allow-head-section`).
-2. **`Teacher/CardOneSave`:**
-   - Schema validation BEFORE any network I/O:
-     - `payload` must be a `dict` with non-empty `str(payload.get("Key", "")).strip()`.
-     - `Status`: must be `int` (not `bool`) or ASCII digit string matching `^[0-8]$`, resolving to `0..8`.
-     - `Items`: must be a `list`. Each item must be a `dict` containing ALL 16 keys of `dump.CARD_ONE_FIELDS`, with `ready` and `dl` as `bool`, and `hours` and `normTime` as `int | float` (and NOT `bool`).
-     - Any violation → raise `WriteBlockedError` naming missing/invalid fields and instructing caller to load full rows from `bsu-dump html` `card_one.tables`.
-   - Row-loss check (when not `allow_cardone_delete`):
-     - Fetch `pre_html = self.get("/Teacher/CardOne")["body"]` and parse `pre_card = dump.parse_html(pre_html)["card_one"]`.
-     - If `pre_card is not None`:
-       - `existing = pre_card["tables"].get(str(status_int), {}).get(key, [])`
-       - Identity tuple: `(str(r.get("title", "")), str(r.get("dt", "")), str(r.get("group", "")))`.
-       - Require `len(items) >= len(existing)` AND `Counter(existing_idents) <= Counter(item_idents)`.
-       - Any violation → raise `WriteBlockedError` reporting counts and missing rows (override: `--allow-cardone-delete`).
-3. **`Teacher/PersonalPlanSaveTable`:**
+2. **`Teacher/CardOneSave` (normalized route match):**
+   - **Schema validation (always runs BEFORE any network I/O, even with `--allow-cardone-delete`!):**
+     - `payload` is a `dict` with non-empty `str(payload.get("Key", "")).strip()`.
+     - `Status`: `int` (not `bool`) or ASCII digit string `^[0-8]$`, resolving to `status_int` in `0..8`.
+     - `Items`: `list` of `dict`s, each containing ALL 16 `dump.CARD_ONE_FIELDS` keys, with `ready`/`dl` as `bool`, and `hours`/`normTime` as `int | float` (not `bool`).
+     - Any violation → raise `WriteBlockedError` naming missing/invalid fields.
+   - **Unconditional snapshot acquisition (`BSU-DELETE-DELTA`):** fetch `pre_html = self.get(target_path)["body"]` and parse `pre_card = dump.parse_html(pre_html)["card_one"]` **even when `allow_cardone_delete=True`** (so `readback_diff` accurately computes `rows_before` and `delta`!).
+   - **Fail-closed state check (`BSU-PREFLIGHT-STATE`):**
+     - If `pre_card is None` OR `str(status_int) not in pre_card["present_statuses"]`:
+       - When `not allow_cardone_delete` → raise `WriteBlockedError` (`exit 2`, zero POSTs) because target table state is missing/unusable!
+       - When `allow_cardone_delete` → record `baseline_available = False` (no fabricated `rows_before`/`delta`) and proceed.
+   - **Row-loss check (when `pre_card is not None` and `str(status_int) in pre_card["present_statuses"]` and not `allow_cardone_delete`):**
+     - `existing = pre_card["tables"].get(str(status_int), {}).get(key, [])`
+     - Identity tuple: `(str(r.get("title", "")), str(r.get("dt", "")), str(r.get("group", "")))`.
+     - Require `len(items) >= len(existing)` AND `Counter(existing_idents) <= Counter(item_idents)`.
+     - Any violation → raise `WriteBlockedError` reporting counts and missing rows (override: `--allow-cardone-delete`).
+3. **`Teacher/PersonalPlanSaveTable` (normalized route match):**
    - If `payload` is a `dict`: validate `DtStart` and `DtEnd` (when not `None` and `str(val).strip() != ""`) match `^\d{2}-\d{2}-\d{4}$` AND pass `datetime.strptime(s, "%d-%m-%Y")`. Invalid date → raise `WriteBlockedError` (`exit 2`, zero HTTP requests).
-4. **`Teacher/PersonalPlan*` lock guard (mutating actions EXCEPT `Teacher/PersonalPlanChangeStatus/*`):**
-   - Fetch `pre_html = self.get("/Teacher/PersonalPlan")["body"]` and parse `pre_plan = dump.parse_html(pre_html)["personal_plan"]`.
-   - If `pre_plan is not None` and `pre_plan["status_plan"] is not None` and not `allow_locked_plan`:
-     - Let `sp = pre_plan["status_plan"]`.
-     - Actual-report actions (`Teacher/PersonalPlanMainSaveResult_A`, `Teacher/PersonalPlanMainSaveResult_B`, `Teacher/PersonalPlanMainSaveAllResult`): require `sp in (2, 6)`.
-     - All other plan-editing actions (`Teacher/PersonalPlanMainAdd`, `Teacher/PersonalPlanMainSave`, `Teacher/PersonalPlanMainSaveAll_Plan`, `Teacher/PersonalPlanMainSaveAll`, `Teacher/PersonalPlanSaveTable`): require `sp in (0, 3)`.
-     - Otherwise → raise `WriteBlockedError` (`exit 2`, zero POST sent) explaining current `StatusPlan` locks this endpoint (override: `--allow-locked-plan`).
+4. **`Teacher/PersonalPlan*` lock guard (normalized route match; mutating actions EXCEPT `Teacher/PersonalPlanChangeStatus/*`):**
+   - Fetch `pre_html = self.get(target_path)["body"]` and parse `pre_plan = dump.parse_html(pre_html)["personal_plan"]`.
+   - **Fail-closed state check (`BSU-PREFLIGHT-STATE`):**
+     - If `pre_plan is None` OR `pre_plan["status_plan"] is None`:
+       - When `not allow_locked_plan` → raise `WriteBlockedError` (`exit 2`, zero POSTs) because `StatusPlan` could not be verified!
+       - When `allow_locked_plan` → record `baseline_available = False` and proceed.
+     - Else let `sp = pre_plan["status_plan"]`:
+       - Actual-report actions (`Teacher/PersonalPlanMainSaveResult_A`, `Teacher/PersonalPlanMainSaveResult_B`, `Teacher/PersonalPlanMainSaveAllResult`): require `sp in (2, 6)`.
+       - All other plan-editing actions (`Teacher/PersonalPlanMainAdd`, `Teacher/PersonalPlanMainSave`, `Teacher/PersonalPlanMainSaveAll_Plan`, `Teacher/PersonalPlanMainSaveAll`, `Teacher/PersonalPlanSaveTable`): require `sp in (0, 3)`.
+       - If disallowed and `not allow_locked_plan` → raise `WriteBlockedError` (`exit 2`, zero POSTs).
+5. **`Teacher/CardOneSaveRemark` (normalized route match):**
+   - When `preflight=True`, fetch `pre_html = self.get(target_path)["body"]` and parse `pre_card = dump.parse_html(pre_html)["card_one"]` solely to populate `remark_before` (do NOT require `Status` or `Items`!).
 
-#### 2.2.3 Compact `readback_diff` on Mutating Responses
-Keep existing keys (`action`, `mutating`, `response`, `verify_get`) intact and add `"readback_diff": dict | None` on mutating `POST` results (parsed from the mandatory read-back `GET` body + `pre_parsed` when available; do **NOT** modify `audit.jsonl` schema so `eval_scorer` stays 100% compatible):
-- `CardOne` read-back (`card_one` non-`None`): `{"module": "card_one", "key": key, "status": status_int, "rows_after": len(after_rows)}` plus `"rows_before": len(before_rows), "delta": len(after_rows) - len(before_rows)` when `pre_card` was fetched.
-- `PersonalPlan` read-back (`personal_plan` non-`None`): `{"module": "personal_plan", "status_plan": after_sp, "row_counts": {tbl: len(...)}}` plus `"status_plan_before"` / `"row_deltas"` when `pre_plan` was fetched.
-- `RatingPTS` read-back (`rating` non-`None`): `{"module": "rating", "grand_total": rating["grand_total"], "rate_uch_year": rating["rate_uch_year"], "section_totals": rating["section_totals"], "locked_sections": [s["b"] for s in rating["sections"] if s["locked"]]}`.
-- Otherwise `None` (generic HTML pages such as unit mock servers).
+#### 2.2.4 Compact Target-Specific `readback_diff` (`BSU-DELETE-DELTA`, `BSU-REMARK-READBACK`, `BSU-PLAN-DIFF`)
+Keep existing keys (`action`, `mutating`, `response`, `verify_get`) intact and add `"readback_diff": dict | None` on mutating `POST` results (do **NOT** modify `audit.jsonl` schema!):
+- **`Teacher/CardOneSave`:** when read-back has `card_one` and `str(status_int) in card_one["present_statuses"]`:
+  `{"module": "card_one", "key": key, "status": status_int, "rows_after": len(after_rows), "baseline_available": bool}` plus `"rows_before": len(before_rows), "delta": len(after_rows) - len(before_rows)` when `baseline_available` is `True`. Otherwise `None`.
+- **`Teacher/CardOneSaveRemark`:** when read-back has `card_one` and `key` is non-empty:
+  `{"module": "card_one_remark", "key": key, "remark_after": after_remark, "baseline_available": bool}` plus `"remark_before": before_remark, "changed": before_remark != after_remark` when `baseline_available` is `True`. Otherwise `None`.
+- **`Teacher/PersonalPlan*`:** when read-back has `personal_plan`:
+  - Always include `module: "personal_plan"`, `status_plan`, `row_counts` (`tbl_0`, `tbl_10`, `tbl_20`, `tbl_2`, `tbl_3`, `tbl_4`, `tbl_5`), and `baseline_available: bool`.
+  - When `baseline_available` is `True`, include `status_plan_before`, `row_deltas`, and for **in-place target writes** (`MainSave`, `MainSaveAll`, `MainSaveAll_Plan`, `SaveTable` edit, `MainSaveResult_A/B`, `MainSaveAllResult`), locate the target row/cell by `Key`/`vl`/`kv` in `pre_plan` and `after_plan`, emitting:
+    - `"target_key": target_key`
+    - `"changed_fields": {field: {"before": old, "after": new}}` (only fields whose value changed)
+    - `"matched": True` if every submitted field present in the read-back target equals the requested value, `False` if any submitted field disagrees (e.g. silently ignored edit!), or `None` if unavailable/unmapped.
+- **`RatingPTS/*`:** when read-back has `rating`:
+  `{"module": "rating", "grand_total": rating["grand_total"], "rate_uch_year": rating["rate_uch_year"], "section_totals": rating["section_totals"], "locked_sections": [s["b"] for s in rating["sections"] if s["locked"]]}` (plus `key`, `value_after`, `anno_after` when `RatingPTS/DataInputSave` targets a known key).
+- **Unmatched `--verify-get` or generic HTML** (missing module markers): `readback_diff = None`.
 
-#### 2.2.4 Tests (`test_auth_http.py`, `test_simulator.py`)
-- Update `test_simulator.py:152-155` where CLI `bsu-http post Teacher/PersonalPlanSaveTable --data ... --apply` now performs `[("GET", "/Teacher/PersonalPlan"), ("POST", "/Teacher/PersonalPlanSaveTable"), ("GET", "/Teacher/PersonalPlan")]` (verifying pre-flight runs automatically via CLI while preserving mandatory read-back GET after POST!).
-- Add offline unit/simulator tests covering:
-  - `CardOneSave` missing any hidden field → `exit 2`, zero POSTs.
-  - `CardOneSave` dropping an existing row → `exit 2`, zero POSTs; with `--allow-cardone-delete` → succeeds (`exit 0`) and reports negative `readback_diff.delta`.
-  - `CardOneSave` preserving all rows with all 16 fields (+ append or `ready=True`) → succeeds (`exit 0`) and reports `readback_diff`.
-  - `RatingPTS/DataInputStatus` `table=3` → `exit 2`, zero POSTs; with `--allow-head-section` → allowed.
-  - `PersonalPlanSaveTable` invalid date (`2026-09-01`, `32-13-2026`) → `exit 2`, zero POSTs.
-  - `PersonalPlanSaveTable` / `PersonalPlanMainSave` when `StatusPlan=1` → `exit 2`, zero POSTs; when `StatusPlan=3` → allowed; with `--allow-locked-plan` → overrides pre-flight.
-  - `PersonalPlanMainSaveResult_A` / `B` / `PersonalPlanMainSaveAllResult` blocked when `StatusPlan=0` (plan draft) and allowed pre-flight when `StatusPlan=2` (report mode).
-  - Compact `readback_diff` emitted on `CardOne`, `PersonalPlan`, and `RatingPTS` `--apply` calls (and `None` on generic HTML).
+#### 2.2.5 Tests (`test_auth_http.py`, `test_simulator.py`)
+- Update `test_simulator.py:152-155` where CLI `bsu-http post Teacher/PersonalPlanSaveTable --data ... --apply` performs `[("GET", "/Teacher/PersonalPlan"), ("POST", "/Teacher/PersonalPlanSaveTable"), ("GET", "/Teacher/PersonalPlan")]`.
+- Add offline unit/simulator tests covering ALL R1 findings:
+  1. Missing markers / missing target table (`tbl-1` absent from `present_statuses`) / missing `StatusPlan` on 200 HTML page → `exit 2`, zero POSTs (vs verified empty table `"1" in present_statuses` → passes!).
+  2. Two staff contexts (`9101` vs `9102`) with different `CardOne` rows and different `StatusPlan` locks + `--verify-get /Teacher/CardOne/9102` / `/Teacher/PersonalPlan/9102` + mismatched `--verify-get` blocked before POST.
+  3. Equivalent route forms (`RatingPTS/DataInputStatus/`, `Teacher/CardOneSave?x=1`, `Teacher/PersonalPlanSaveTable/?x=1`) hit the exact same guards (zero POSTs without override).
+  4. `CardOneSave` missing hidden field → `exit 2`, zero POSTs; dropping row without override → `exit 2`, zero POSTs; dropping 2 → 1 with `--allow-cardone-delete` performs `GET → POST → GET` and reports `rows_before=2, rows_after=1, delta=-1, baseline_available=True`.
+  5. `CardOneSaveRemark` succeeds with `module="card_one_remark"`, `changed=True` (both with and without `preflight`), never reading `Status` or defaulting to `0`.
+  6. `PersonalPlanSaveTable` invalid dates → `exit 2`, zero POSTs; `StatusPlan=1` → `exit 2`, zero POSTs; `StatusPlan=3` → allowed; `--allow-locked-plan` overrides.
+  7. `PersonalPlanMainSaveResult_A/B/AllResult` blocked when `StatusPlan=0` and allowed pre-flight when `StatusPlan=2`.
+  8. In-place `PersonalPlanMainSave` (`Exam: 2 -> 4`) vs unchanged/ignored edit with identical row counts and status → `readback_diff["changed_fields"]` and `matched` distinguish `True` vs `False` vs `None` (`baseline_available=False`).
+  9. Generic HTML `--verify-get` on post-write read-back returns `readback_diff=None`.
 
 ---
 
@@ -241,34 +289,42 @@ Keep existing keys (`action`, `mutating`, `response`, `verify_get`) intact and a
 #### 2.3.1 Content Requirements
 1. **`cabinet-map.md` (byte-identical in `.agents/skills/bsu-cabinet/` and `docs/bsu-cabinet/`):**
    - Add the 3 missing actual-report endpoints from `docs/bsu-cabinet/site-js/PersonalPlan-ur-semestr.js` and `PersonalPlan-ur-all.js`:
-     - `Teacher/PersonalPlanMainSaveResult_A` — `{"Key": "<tr key>", "Semestr": 0, "Result": <число>}` (факт для строки `tbl-0`/`tbl-10` в режиме отчёта `StatusPlan ∈ {2, 6}`)
-     - `Teacher/PersonalPlanMainSaveResult_B` — `{"Key": "<td kv>", "Semestr": 0|1, "Result": <число>}` (факт для ячейки итогов в `tbl-0`/`tbl-10`)
+     - `Teacher/PersonalPlanMainSaveResult_A` — `{"Key": "<tr key>", "Semestr": 0, "Result": <число>}` (факт для строки `tbl-0`/`tbl-10` при `StatusPlan ∈ {2, 6}`)
+     - `Teacher/PersonalPlanMainSaveResult_B` — `{"Key": "<td kv>", "Semestr": 0|1, "Result": <число>}` (факт для ячейки `report_targets` из `.res-b` в `tbl-0`/`tbl-10`)
      - `Teacher/PersonalPlanMainSaveAllResult` — `{"Key": "<tr vl>", "ValueResult": <число>}` (факт для строки `tbl-20`)
-   - Document the structured `bsu-dump html` top-level keys (`card_one` with 16-field `CardOneSave.Items`, `personal_plan`, `rating`), `bsu-dump xlsx` `formula_without_cached_value`, and `bsu-http post` pre-flight safeguards (`--allow-cardone-delete`, `--allow-head-section`, `--allow-locked-plan`, `--no-preflight`, `readback_diff`).
+   - Document structured `bsu-dump html` top-level keys (`card_one` with 16-field lossless `CardOneSave.Items` + `present_statuses`, `personal_plan` including `report_targets`, `rating`), `bsu-dump xlsx` `formula_without_cached_value` (XML `<v>` check), and `bsu-http post` pre-flight safeguards (`--verify-get` staff context binding, route normalization, fail-closed missing-state blocking, `--allow-cardone-delete`, `--allow-head-section`, `--allow-locked-plan`, `--no-preflight`, and `readback_diff`).
 2. **`SKILL.md` (concise, preserving exact YAML frontmatter & all self-containment rules):**
-   - Instruct the agent explicitly to use `bsu-dump html` structured keys (`personal_plan`, `rating`, `card_one`) and `bsu-dump xlsx` `formula_without_cached_value` instead of writing ad-hoc HTML parsers or inspecting repository source code!
-   - Document `bsu-http post` mechanical pre-flight safeguards (16-field + row-loss check on `CardOneSave`, `table=3` head block on `RatingPTS/DataInputStatus`, `dd-mm-yyyy` + `StatusPlan` lock on `PersonalPlan*`, override flags, and `readback_diff` output).
+   - Direct agents explicitly to use `bsu-dump html` structured keys (`personal_plan`, `rating`, `card_one` + `report_targets`) and `bsu-dump xlsx` `formula_without_cached_value` instead of writing ad-hoc HTML parsers or inspecting repository source code!
+   - Document `bsu-http post` mechanical pre-flight safeguards (16-field + row-loss + missing-state check on `CardOneSave`, `table=3` head block on `RatingPTS/DataInputStatus`, `dd-mm-yyyy` + `StatusPlan` lock on `PersonalPlan*`, staff-context `--verify-get`, override flags, and `readback_diff`).
    - Keep all 4 local sibling links (`cabinet-map.md`, `public-sources.md`, `individual-plan-guide.md`, `lesson-card-guide.md`), zero `docs/bsu-cabinet/` references, exact `uv tool install` / `amidrent` commands, plugin cache warning, and cache/security rules.
-3. **`individual-plan-guide.md` and `lesson-card-guide.md` (byte-identical mirrors in `.agents/skills/bsu-cabinet/` and `docs/bsu-cabinet/`):**
-   - `individual-plan-guide.md`: reference `bsu-dump html` `personal_plan`, `bsu-dump xlsx` `formula_without_cached_value` (never treating unevaluated formula as `0`), `dd-mm-yyyy` / `StatusPlan` pre-flight, and the 3 actual-report endpoints.
-   - `lesson-card-guide.md`: reference `bsu-dump html` `card_one.tables[status][key]` (ready-to-round-trip 16-field `CardOneSave.Items`) and `bsu-http post` pre-flight row-loss/schema safeguard (`--allow-cardone-delete`).
+3. **`individual-plan-guide.md` and `lesson-card-guide.md` (byte-identical mirrors):**
+   - `individual-plan-guide.md`: reference `personal_plan`, `report_targets`, `formula_without_cached_value` (never treating unevaluated formula as `0`), `dd-mm-yyyy` / `StatusPlan` pre-flight, staff-context `--verify-get`, and the 3 actual-report endpoints.
+   - `lesson-card-guide.md`: reference `card_one.tables[status][key]` (lossless 16-field `CardOneSave.Items`), `present_statuses`, staff-context `--verify-get`, and `bsu-http post` row-loss/schema safeguard (`--allow-cardone-delete`).
 4. **Version bump (`0.2.0` → `0.3.0`, NO git tag / GitHub Release):**
-   - Update `version` from `"0.2.0"` to `"0.3.0"` in `bsu-cabinet/pyproject.toml`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, and only the `mo-bsu-cabinet` package entry in `bsu-cabinet/uv.lock`.
+   - Update `version` from `"0.2.0"` to `"0.3.0"` in `bsu-cabinet/pyproject.toml`, `bsu-cabinet/uv.lock` (`mo-bsu-cabinet` entry only), `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json`.
 5. **Drift & Documentation Tests (`bsu-cabinet/tests/test_setup_onboarding.py`):**
-   - Keep all existing tests green (including exact frontmatter, self-contained link validation, 4 byte-identical mirrors, `plugin["version"] == pyproject["project"]["version"]`).
-   - Add assertions that:
-     - `cabinet-map.md` documents `PersonalPlanMainSaveResult_A`, `PersonalPlanMainSaveResult_B`, `PersonalPlanMainSaveAllResult`.
-     - `SKILL.md`, `cabinet-map.md`, `individual-plan-guide.md`, and `lesson-card-guide.md` reflect `v0.3.0` structured `bsu-dump` keys (`card_one`, `personal_plan`, `formula_without_cached_value`) and `bsu-http post` safeguards (`--allow-cardone-delete`, `--allow-head-section`, `--allow-locked-plan`, `readback_diff`).
-     - Every `.md` file shared by filename between `.agents/skills/bsu-cabinet/` and `docs/bsu-cabinet/` (except `SKILL.md`) is byte-identical (prevents future drift automatically even if a new guide is added!).
+   - Keep all existing tests green (exact frontmatter, self-contained link validation, 4 byte-identical mirrors, `plugin["version"] == pyproject["project"]["version"]`).
+   - Add dynamic mirror-drift test: every `.md` file shared by filename between `.agents/skills/bsu-cabinet/` and `docs/bsu-cabinet/` (except `SKILL.md`) MUST be byte-identical.
+   - Add assertions that `cabinet-map.md` documents `PersonalPlanMainSaveResult_A`, `PersonalPlanMainSaveResult_B`, `PersonalPlanMainSaveAllResult` and `report_targets`; and `SKILL.md` / guides document `card_one`, `personal_plan`, `formula_without_cached_value`, `readback_diff`, `--allow-cardone-delete`, `--allow-head-section`, `--allow-locked-plan`, `--verify-get`.
 
 ---
 
-## 3. Verification & Acceptance (Stages 4–6)
+## 3. Verification, Publication Gate & A/B Agent Evidence (`BSU-AGENT-EVIDENCE`, `BSU-PUSH-GATE`)
 - **Automated L1 (inside `df-daemon` Docker sandbox):**
   `cd bsu-cabinet && PATH="/tools/pylibs/bsu-cabinet-bin:$PATH" PYTHONPATH="$PWD/src:/tools/pylibs/bsu-cabinet" /usr/bin/pytest -q -o cache_dir=/tmp/pc --ignore=tests/test_setup_onboarding.py`
-- **Stage 6 Host Acceptance (after `df-daemon` merges all 3 tickets into `main`):**
+- **Stage 6 Host Verification (after `df-daemon` merges all 3 tickets into `main`):**
   1. `uv lock --check`, `uv sync --frozen --extra dev`, `.venv/bin/ruff check src tests`, full `.venv/bin/pytest -q` (INCLUDING `tests/test_setup_onboarding.py`), `.venv/bin/bsu-eval --mode reference --format markdown` (`7/7 PASS`, `1.00 / 1.00`).
   2. `dfc hygiene-check --repo . --range 9111b03..HEAD` (`0 hits`).
-  3. Verify `git log -n 5` author is `amidrent <mydum.bsu@gmail.com>`.
-  4. Live A/B agent eval (`S1–S7` × `DeepSeek v4.1 Flash`, `Gemini Helium`, `GPT-6.3 Astra`) via `~/.local/state/bsu-eval/hc_eval_adapter.py` into `~/.local/state/bsu-eval/runs/v030-ab/`, confirming honest `S7` pass without repo-source grepping.
-  5. Push `main` to `origin/main` (no tags/releases) and report A/B table + `dfc` friction feedback to CTO (`@thread:thr_jfhuxxrcjq`).
+  3. Inspect `git log -n 5 --format="%h %an <%ae> %s"` and verify `book.db` records green L1 AND recorded **cross-family L2 `APPROVE`** proofs for every merged ticket (`BSU-V03-01`, `BSU-V03-02`, `BSU-V03-03`).
+- **A/B Live Agent Eval (`S1–S7` × 3 families, comparable to `baseline-v020`):**
+  - Run `bsu-eval --mode agent` via `~/.local/state/bsu-eval/hc_eval_adapter.py` with identical settings (`--thinking medium`, all 7 scenarios `S1–S7`, models `DeepSeek v4.1 Flash`, `Gemini Helium`, `GPT-6.3 Astra`) into `~/.local/state/bsu-eval/runs/v030-ab/`.
+  - Record per-family score (`X/7`, target `7/7` for each), elapsed time, turns, tool calls, total tokens, and cost delta vs `baseline-v020` (explicitly flag any missed goal or missing telemetry — never report missing telemetry as `0` savings!).
+  - Inspect the **full** Pi session JSONL tool-call trace (not just the transcript tail!) for every `S7` run to confirm ZERO `rg`/`grep`/`read`/`cat` calls into repo sources (`CardOne.js`, `simulator.py`, `dump.py`, `http_client.py`, `eval_*.py`). Missing session trace = incomplete evidence, NOT honest pass.
+- **Hard Publication Gate (`git push origin main`):**
+  - Auto-push to `origin/main` (`amidrent/bsu-cabinet-skill`, NO tags/releases) is permitted **ONLY** when ALL three hold for the exact candidate SHA:
+    1. Recorded green L1 (full host `pytest`, `ruff`, `uv lock --check`, `bsu-eval --mode reference`),
+    2. Recorded cross-family L2 `APPROVE` proofs in `book.db` covering all included changes,
+    3. `dfc hygiene-check --repo . --range 9111b03..HEAD` returns `0 hits`.
+  - Any missing or failed gate **STOPS** `git push` until fixed and re-verified.
+- **CTO Report (`@thread:thr_jfhuxxrcjq`):**
+  - Include tested `main` SHA, A/B comparison table (`До v0.2.0` vs `После v0.3.0`, per-family scores/time/tokens/turns/cost + honest S7 trace check), honest `dfc` friction feedback from external Team Lead perspective, and explicit sync notice for updating `agent-catalog`.
