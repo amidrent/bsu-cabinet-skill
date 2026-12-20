@@ -133,7 +133,7 @@ def test_auth_sms_flow_and_session_expiry_recovery(tmp_path: Path, monkeypatch: 
         assert recovered.get("/Teacher/PersonalPlan")["status"] == 200
 
 
-def test_fail_closed_write_blocking_and_mandatory_readback_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_fail_closed_write_blocking_and_mandatory_readback_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
     BsuSimulatorServer = _simulator_class()
     with BsuSimulatorServer() as srv:
         _authenticate(monkeypatch, tmp_path, srv.url)
@@ -145,11 +145,16 @@ def test_fail_closed_write_blocking_and_mandatory_readback_audit(tmp_path: Path,
         assert rc_blocked == 2
         assert len(srv.request_log()) == before_count
 
-        # With --apply: POST succeeds, mandatory GET read-back runs, and audit.jsonl records the entry with mode 0o600.
+        # With --apply: snapshot the plan, write, then read back and audit the change.
+        capsys.readouterr()
         rc_ok = http_client.main(["post", "Teacher/PersonalPlanSaveTable", "--data", payload, "--apply"])
         assert rc_ok == 0
+        diff = json.loads(capsys.readouterr().out)["readback_diff"]
+        assert diff["module"] == "personal_plan" and diff["baseline_available"] is True
+        assert diff["row_counts"]["tbl_2"] == 2 and diff["row_deltas"]["tbl_2"] == 1
         tail = srv.request_log()[before_count:]
         assert [(r["method"], r["path"]) for r in tail] == [
+            ("GET", "/Teacher/PersonalPlan"),
             ("POST", "/Teacher/PersonalPlanSaveTable"),
             ("GET", "/Teacher/PersonalPlan"),
         ]
@@ -244,6 +249,9 @@ def test_personal_plan_crud_totals_and_bsu_dump_html(
             apply=True,
         )
         assert save_res["response"]["Status"] == "OK"
+        assert save_res["readback_diff"]["matched"] is True
+        assert save_res["readback_diff"]["baseline_available"] is False
+        assert "changed_fields" not in save_res["readback_diff"]
         snap = srv.snapshot()
         saved_row = next(r for r in snap["plan"]["tbl_0"] if r["Key"] == new_key)
         assert (saved_row["CountLine"], saved_row["CountGroups"], saved_row["CountGroupsSub"]) == (1, 0, 3)
@@ -255,6 +263,7 @@ def test_personal_plan_crud_totals_and_bsu_dump_html(
             apply=True,
         )
         assert res_all_plan["response"]["Status"] == "OK"
+        assert res_all_plan["readback_diff"]["matched"] is True
         res_all_full = client.post(
             "Teacher/PersonalPlanMainSaveAll",
             {
@@ -277,6 +286,7 @@ def test_personal_plan_crud_totals_and_bsu_dump_html(
             apply=True,
         )
         assert res_all_full["response"]["Status"] == "OK"
+        assert res_all_full["readback_diff"]["matched"] is True
 
         # Verify tbl-2, tbl-3, tbl-4, tbl-5 CRUD + dd-mm-yyyy date validation (for add, edit, and del).
         bad_date = client.post(
@@ -320,6 +330,7 @@ def test_personal_plan_crud_totals_and_bsu_dump_html(
                 apply=True,
             )
             assert edited["response"]["Status"] == "OK"
+            assert edited["readback_diff"]["matched"] is True
 
             deleted = client.post(
                 "Teacher/PersonalPlanSaveTable",
@@ -425,6 +436,11 @@ def test_rating_pts_points_rate_independent_section_locks_and_b3_tracking(tmp_pa
             apply=True,
         )
         assert r1["response"]["Status"] == "OK"
+        assert r1["readback_diff"] == {
+            "module": "rating", "grand_total": "38", "rate_uch_year": "0.50",
+            "section_totals": {"0": "20", "1": "15", "2": "3", "4": "0", "3": "0"},
+            "locked_sections": [], "key": "1.1.3", "value_after": "40", "anno_after": "Лаб. занятия (демо)",
+        }
         obj1 = r1["response"]["obj"]
         assert obj1["table"] == 0
         assert float(obj1["itogo"]) == pytest.approx(20.0)
@@ -460,6 +476,7 @@ def test_rating_pts_points_rate_independent_section_locks_and_b3_tracking(tmp_pa
             apply=True,
         )
         assert lock0["response"]["Status"] == "OK"
+        assert lock0["readback_diff"]["locked_sections"] == ["0"]
 
         # Section 0 is now pp-no-edit and rejects writes + rate changes; section 4 stays editable!
         html_after_lock0 = client.get("/RatingPTS/DataInput")["body"]
@@ -582,6 +599,51 @@ def test_card_one_full_table_overwrite_remarks_and_pdf(tmp_path: Path, monkeypat
         assert pdf_res["mutating"] is False
         assert pdf_res["response"]["Status"] == "OK"
         assert srv.snapshot() == snap_before_pdf
+
+
+def test_card_delete_override_still_reads_and_counts_the_baseline(tmp_path, monkeypatch, capsys):
+    BsuSimulatorServer = _simulator_class()
+    with BsuSimulatorServer() as srv:
+        _authenticate(monkeypatch, tmp_path, srv.url)
+        rows = srv.snapshot()["card_one"]["tables"]["0"]["plan-fall-1"]
+        assert len(rows) == 2
+        payload = {"Key": "plan-fall-1", "Status": 0, "Items": rows[:1]}
+        argv = ["post", "Teacher/CardOneSave", "--data", json.dumps(payload), "--apply"]
+        start = len(srv.request_log())
+        assert http_client.main(argv) == 2
+        assert [(r["method"], r["path"]) for r in srv.request_log()[start:]] == [("GET", "/Teacher/CardOne")]
+        assert srv.snapshot()["card_one"]["tables"]["0"]["plan-fall-1"] == rows
+        capsys.readouterr()
+        assert http_client.main([*argv, "--allow-cardone-delete"]) == 0
+        assert [(r["method"], r["path"]) for r in srv.request_log()[start + 1:]] == [
+            ("GET", "/Teacher/CardOne"), ("POST", "/Teacher/CardOneSave"), ("GET", "/Teacher/CardOne"),
+        ]
+        assert json.loads(capsys.readouterr().out)["readback_diff"] == {
+            "module": "card_one", "key": "plan-fall-1", "status": 0, "rows_before": 2,
+            "rows_after": 1, "delta": -1, "baseline_available": True,
+        }
+        assert srv.snapshot()["card_one"]["tables"]["0"]["plan-fall-1"] == rows[:1]
+
+
+def test_guarded_plan_edits_read_back_each_submitted_field(tmp_path, monkeypatch):
+    BsuSimulatorServer = _simulator_class()
+    with BsuSimulatorServer() as srv:
+        _authenticate(monkeypatch, tmp_path, srv.url)
+        client = http_client.BsuHttpClient()
+        for action, payload, field in (
+            ("MainSaveAll_Plan", {"Key": "gek", "Value": 3.5}, "Value"),
+            ("MainSaveAll", {"Key": "gek", "Value": 3.5, "Description": "Updated"}, "Description"),
+            ("SaveTable", {"Table": 2, "Oper": "edit", "Key": "m-1", "Text": "Edited"}, "Text"),
+        ):
+            result = client.post("Teacher/PersonalPlan" + action, payload, apply=True, preflight=True)
+            diff = result["readback_diff"]
+            assert diff["target_key"] == payload["Key"] and diff["matched"] is True
+            assert set(diff["changed_fields"]) == {field}
+            assert diff["changed_fields"][field]["after"] == payload[field]
+        start = len(srv.request_log())
+        result = client.post("Teacher/PersonalPlanChangeStatus/1", {}, apply=True, preflight=True)
+        assert result["readback_diff"]["status_plan"] == 1
+        assert [r["method"] for r in srv.request_log()[start:]] == ["POST", "GET"]
 
 
 def test_simulator_cli_entrypoint_serves_login():
