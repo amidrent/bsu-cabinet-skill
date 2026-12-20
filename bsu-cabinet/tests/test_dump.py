@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import io
+import json
+import re
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -226,3 +229,243 @@ def test_rating_keyed_value_survives_unkeyed_noneditable_points(value_class):
     assert (item["key"], item["value"], item["points"], item["anno"]) == ("1.4.3", "2", "40", "Demo")
     assert item["editable"] == (value_class == "pp-edit")
     assert item["title"] == "Syllabus" and item["price"] == "20"
+
+def _save_workbook(path: Path, *sheet_names: str) -> Path:
+    wb = openpyxl.Workbook()
+    names = sheet_names or ("Sheet1",)
+    ws = wb.active
+    ws.title = names[0]
+    ws.append(["Header", 1])
+    for name in names[1:]:
+        wb.create_sheet(name).append([name, 2])
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def _make_dangling_shared_string_xlsx(path: Path, tmp_path: Path) -> Path:
+    base = _save_workbook(tmp_path / "dangling_base.xlsx")
+    with zipfile.ZipFile(base) as zin, zipfile.ZipFile(path, "w") as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/sharedStrings.xml":
+                continue
+            data = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                text = data.decode("utf-8")
+                text = text.replace(
+                    "</Types>",
+                    '<Override PartName="/xl/sharedStrings.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml" />'
+                    "</Types>",
+                )
+                data = text.encode("utf-8")
+            elif item.filename == "xl/_rels/workbook.xml.rels":
+                text = data.decode("utf-8")
+                text = text.replace(
+                    "</Relationships>",
+                    '<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" '
+                    'Target="sharedStrings.xml" Id="rId99" />'
+                    "</Relationships>",
+                )
+                data = text.encode("utf-8")
+            elif item.filename == "xl/worksheets/sheet1.xml":
+                text, replaced = re.subn(
+                    r'<c r="A1"[^>]*>.*?</c>',
+                    '<c r="A1" t="s"><v>99</v></c>',
+                    data.decode("utf-8"),
+                    count=1,
+                )
+                assert replaced == 1
+                data = text.encode("utf-8")
+            zout.writestr(item, data)
+        zout.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">'
+            "<si><t>hello</t></si></sst>",
+        )
+    return path
+
+
+def _make_manifest_without_workbook(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as zout:
+        zout.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml" />'
+            "</Types>",
+        )
+    return path
+
+
+def _run_cli_error(capsys, argv: list[str]) -> tuple[int, dict[str, object]]:
+    rc = dump.main(argv)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith("\n")
+    assert captured.err.count("\n") == 1
+    payload = json.loads(captured.err)
+    assert set(payload) == {"ok", "error", "message"}
+    assert payload["ok"] is False
+    assert isinstance(payload["message"], str) and payload["message"]
+    return rc, payload
+
+
+def _assert_cli_json(capsys, argv: list[str], expected: dict[str, object], compact: bool) -> None:
+    assert dump.main(argv) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if compact:
+        expected_text = json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
+        assert len(captured.out.splitlines()) == 1
+    else:
+        expected_text = json.dumps(expected, ensure_ascii=False, indent=2)
+        assert len(captured.out.splitlines()) > 1
+    assert captured.out == expected_text + "\n"
+    assert json.loads(captured.out) == expected
+
+
+def test_cli_html_compact_and_pretty_output(tmp_path: Path, capsys):
+    html_file = tmp_path / "page.html"
+    html_file.write_text(
+        "<html><head><title>Тест</title></head><body>"
+        "<table id='tbl'><tr><td>Значение</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+    expected = parse_html(html_file.read_text(encoding="utf-8"))
+    _assert_cli_json(capsys, ["html", str(html_file), "--compact"], expected, compact=True)
+    _assert_cli_json(capsys, ["html", str(html_file)], expected, compact=False)
+
+
+def test_cli_xlsx_compact_and_pretty_output(tmp_path: Path, capsys):
+    xlsx_file = _save_workbook(tmp_path / "book.xlsx", "Load")
+    expected = dump_xlsx(xlsx_file)
+    _assert_cli_json(capsys, ["xlsx", str(xlsx_file), "--compact"], expected, compact=True)
+    _assert_cli_json(capsys, ["xlsx", str(xlsx_file)], expected, compact=False)
+
+
+def test_cli_html_missing_file_reports_json_error(tmp_path: Path, capsys):
+    rc, payload = _run_cli_error(capsys, ["html", str(tmp_path / "missing.html")])
+    assert rc == 2
+    assert payload["error"] == "file_not_found"
+
+
+def test_cli_html_directory_and_permission_errors(tmp_path: Path, capsys, monkeypatch):
+    rc, payload = _run_cli_error(capsys, ["html", str(tmp_path)])
+    assert rc == 2
+    assert payload["error"] == "is_directory"
+
+    calls = {"is_dir": 0}
+    real_is_dir = Path.is_dir
+
+    def windows_is_dir(self: Path) -> bool:
+        calls["is_dir"] += 1
+        if calls["is_dir"] == 1:
+            return False
+        return real_is_dir(self)
+
+    def deny_read_text(self: Path, *args, **kwargs) -> str:
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_dir", windows_is_dir)
+        m.setattr(Path, "read_text", deny_read_text)
+        rc, payload = _run_cli_error(capsys, ["html", str(tmp_path)])
+    assert rc == 2
+    assert payload["error"] == "is_directory"
+    assert calls["is_dir"] >= 2
+
+    html_file = tmp_path / "page.html"
+    html_file.write_text("<html></html>", encoding="utf-8")
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", deny_read_text)
+        rc, payload = _run_cli_error(capsys, ["html", str(html_file)])
+    assert rc == 2
+    assert payload["error"] == "permission_denied"
+
+
+def test_cli_xlsx_missing_file_and_directory_errors(tmp_path: Path, capsys):
+    rc, payload = _run_cli_error(capsys, ["xlsx", str(tmp_path / "missing.xlsx")])
+    assert rc == 2
+    assert payload["error"] == "file_not_found"
+
+    rc, payload = _run_cli_error(capsys, ["xlsx", str(tmp_path)])
+    assert rc == 2
+    assert payload["error"] == "is_directory"
+
+
+def test_cli_xlsx_preflight_permission_and_io_errors(tmp_path: Path, capsys, monkeypatch):
+    target = tmp_path / "book.xlsx"
+    target.write_bytes(b"not relevant")
+
+    def deny_is_dir(self: Path) -> bool:
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_dir", deny_is_dir)
+        rc, payload = _run_cli_error(capsys, ["xlsx", str(target)])
+    assert rc == 2
+    assert payload["error"] == "permission_denied"
+
+    def deny_open(self: Path, *args, **kwargs):
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", deny_open)
+        rc, payload = _run_cli_error(capsys, ["xlsx", str(target)])
+    assert rc == 2
+    assert payload["error"] == "permission_denied"
+
+    def raise_io_error(self: Path) -> bool:
+        raise OSError("name too long")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_dir", raise_io_error)
+        rc, payload = _run_cli_error(capsys, ["xlsx", str(target)])
+    assert rc == 2
+    assert payload["error"] == "io_error"
+
+
+@pytest.mark.parametrize("sheet_args", [[], ["--sheet", "Sheet1"]])
+def test_cli_xlsx_malformed_packages_report_invalid_xlsx(
+    tmp_path: Path, capsys, sheet_args: list[str]
+):
+    non_zip = tmp_path / "nonzip.xlsx"
+    non_zip.write_bytes(b"not a zip archive")
+
+    unsupported = tmp_path / "notes.txt"
+    unsupported.write_text("not excel", encoding="utf-8")
+
+    empty_zip = tmp_path / "empty.xlsx"
+    with zipfile.ZipFile(empty_zip, "w"):
+        pass
+
+    no_workbook = _make_manifest_without_workbook(tmp_path / "noworkbook.xlsx")
+    dangling = _make_dangling_shared_string_xlsx(tmp_path / "dangling.xlsx", tmp_path)
+
+    for path in (non_zip, unsupported, empty_zip, no_workbook, dangling):
+        rc, payload = _run_cli_error(capsys, ["xlsx", str(path), *sheet_args])
+        assert rc == 2, path.name
+        assert payload["error"] == "invalid_xlsx", path.name
+
+
+def test_cli_xlsx_missing_sheet_reports_sheet_not_found(tmp_path: Path, capsys):
+    valid = _save_workbook(tmp_path / "valid.xlsx")
+    rc, payload = _run_cli_error(capsys, ["xlsx", str(valid), "--sheet", "Missing"])
+    assert rc == 2
+    assert payload["error"] == "sheet_not_found"
+
+
+def test_dump_xlsx_programmatic_api_behavior_unchanged(tmp_path: Path):
+    with pytest.raises(FileNotFoundError):
+        dump_xlsx(tmp_path / "missing.xlsx")
+
+    valid = _save_workbook(tmp_path / "valid.xlsx")
+    with pytest.raises(KeyError):
+        dump_xlsx(valid, "Missing")
+
+    two_sheets = _save_workbook(tmp_path / "two.xlsx", "First", "Second")
+    expected = dump_xlsx(two_sheets)
+    assert set(expected["sheets"]) == {"First", "Second"}
+    assert dump_xlsx(two_sheets, "") == expected

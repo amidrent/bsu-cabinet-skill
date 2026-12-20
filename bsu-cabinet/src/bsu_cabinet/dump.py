@@ -287,11 +287,17 @@ def parse_html(html: str) -> dict[str, Any]:
     }
 
 
+class _SheetNotFoundError(KeyError):
+    pass
+
+
 def dump_xlsx(path: Path, sheet_name: str | None = None) -> dict[str, Any]:
     import openpyxl
 
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     try:
+        if sheet_name and sheet_name not in wb.sheetnames:
+            raise _SheetNotFoundError(sheet_name)
         names = [sheet_name] if sheet_name else list(wb.sheetnames)
         sheets: dict[str, list[dict[str, Any]]] = {}
         for name in names:
@@ -332,6 +338,21 @@ def _read_input(src: str) -> str:
     return Path(src).read_text(encoding="utf-8", errors="replace")
 
 
+def _emit_error(code: str, message: str) -> int:
+    print(
+        json.dumps({"ok": False, "error": code, "message": message}, ensure_ascii=False),
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _write_json(data: Any, compact: bool) -> None:
+    if compact:
+        print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_cli_output()
     p = argparse.ArgumentParser(prog="bsu-dump", description="Dump BSU cabinet HTML or Excel to compact JSON")
@@ -339,19 +360,71 @@ def main(argv: list[str] | None = None) -> int:
     h = sub.add_parser("html", help="Parse HTML file (or '-' for stdin) to structured JSON")
     h.add_argument("source", help="HTML file path or '-'")
     h.add_argument("--table-id", help="Filter output to a single table id")
+    h.add_argument("--compact", action="store_true", default=False, help="Emit single-line JSON")
     x = sub.add_parser("xlsx", help="Parse Excel workbook (.xlsx) to compact JSON")
     x.add_argument("path")
     x.add_argument("--sheet", default=None)
+    x.add_argument("--compact", action="store_true", default=False, help="Emit single-line JSON")
     args = p.parse_args(argv)
 
     if args.cmd == "html":
-        parsed = parse_html(_read_input(args.source))
+        try:
+            if args.source != "-" and Path(args.source).is_dir():
+                return _emit_error("is_directory", f"Path is a directory: {args.source}")
+            raw = _read_input(args.source)
+        except IsADirectoryError:
+            return _emit_error("is_directory", f"Path is a directory: {args.source}")
+        except FileNotFoundError:
+            return _emit_error("file_not_found", f"File not found: {args.source}")
+        except PermissionError:
+            if args.source != "-":
+                try:
+                    if Path(args.source).is_dir():
+                        return _emit_error("is_directory", f"Path is a directory: {args.source}")
+                except OSError:
+                    pass
+            return _emit_error("permission_denied", f"Permission denied: {args.source}")
+        except OSError as exc:
+            return _emit_error("io_error", f"IO error: {args.source}: {exc}")
+        parsed = parse_html(raw)
         if args.table_id:
             parsed["tables"] = [t for t in parsed["tables"] if t.get("id") == args.table_id]
-        print(json.dumps(parsed, ensure_ascii=False, indent=2))
+        _write_json(parsed, args.compact)
         return 0
     if args.cmd == "xlsx":
-        print(json.dumps(dump_xlsx(Path(args.path), args.sheet), ensure_ascii=False, indent=2))
+        path = Path(args.path)
+        try:
+            if path.is_dir():
+                return _emit_error("is_directory", f"Path is a directory: {path}")
+            with path.open("rb"):
+                pass
+        except IsADirectoryError:
+            return _emit_error("is_directory", f"Path is a directory: {path}")
+        except FileNotFoundError:
+            return _emit_error("file_not_found", f"File not found: {path}")
+        except PermissionError:
+            return _emit_error("permission_denied", f"Permission denied: {path}")
+        except OSError as exc:
+            return _emit_error("io_error", f"IO error: {path}: {exc}")
+
+        import zipfile
+        from xml.etree import ElementTree as ET
+
+        from openpyxl.utils.exceptions import InvalidFileException
+
+        try:
+            data = dump_xlsx(path, args.sheet)
+        except _SheetNotFoundError:
+            return _emit_error("sheet_not_found", f"Sheet not found: {args.sheet}")
+        except FileNotFoundError:
+            return _emit_error("file_not_found", f"File not found: {path}")
+        except IsADirectoryError:
+            return _emit_error("is_directory", f"Path is a directory: {path}")
+        except PermissionError:
+            return _emit_error("permission_denied", f"Permission denied: {path}")
+        except (InvalidFileException, zipfile.BadZipFile, EOFError, ET.ParseError, KeyError, IndexError, ValueError, OSError) as exc:
+            return _emit_error("invalid_xlsx", f"Invalid xlsx file: {path}: {exc}")
+        _write_json(data, args.compact)
         return 0
     return 2
 
